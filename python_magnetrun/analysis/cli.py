@@ -338,12 +338,11 @@ def _combine_dataframes(all_dfs: list[tuple]) -> tuple:
     df_hybrid = (
         pd.concat(hybrid_list, ignore_index=True) if hybrid_list else pd.DataFrame()
     )
-    hybrid_inc_list = [d[5] for d in all_dfs if d[5] is not None and not d[5].empty]
-    df_hybrid_incidents = (
-        pd.concat(hybrid_inc_list, ignore_index=True)
-        if hybrid_inc_list
-        else pd.DataFrame()
-    )
+    df_hybrid_incidents: dict = {}
+    for d in all_dfs:
+        if d[5] is not None:
+            for k, v in d[5].items():
+                df_hybrid_incidents.setdefault(k, []).extend(v)
     return (
         df_overview,
         df_archive,

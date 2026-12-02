@@ -526,6 +526,37 @@ class TestMain:
         assert exc_info.value.code != 0
 
 
+class TestCombineDataframes:
+    """Test _combine_dataframes."""
+
+    @staticmethod
+    def _row(hybrid_incidents):
+        import pandas as pd
+
+        df = pd.DataFrame({"t": [0.0]})
+        return (df, df, df, {"default": []}, None, hybrid_incidents)
+
+    def test_hybrid_incidents_merged_as_dict(self):
+        """Hybrid incident dicts are merged per type; None rows are skipped."""
+        import pandas as pd
+
+        from python_magnetrun.analysis.cli import _combine_dataframes
+
+        idf = pd.DataFrame({"t": [1.0]})
+        rows = [self._row({"hybrid_trigger": [idf]}), self._row(None)]
+
+        df_hybrid_incidents = _combine_dataframes(rows)[5]
+
+        assert list(df_hybrid_incidents) == ["hybrid_trigger"]
+        assert df_hybrid_incidents["hybrid_trigger"] == [idf]
+
+    def test_no_hybrid_incidents(self):
+        """Without hybrid incidents the result is an empty dict."""
+        from python_magnetrun.analysis.cli import _combine_dataframes
+
+        assert _combine_dataframes([self._row(None)])[5] == {}
+
+
 class TestIntegration:
     """Integration tests for CLI module."""
 
