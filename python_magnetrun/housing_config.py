@@ -50,27 +50,41 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
-import importlib.resources
 import json
 import logging
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
 _USER_CONFIG_DIR = Path.home() / ".config" / "magnetrun"
 
+# Bundled JSON files live next to this module. Resolved from __file__ rather
+# than importlib.resources.files("python_magnetrun"): the latter points to the
+# wrong directory when a plain ``python_magnetrun/`` folder in the current
+# directory is picked up as a namespace package (e.g. a git submodule root).
+_PACKAGE_DIR = Path(__file__).resolve().parent
+
 
 def get_bundled_housing_config_path(housing: str) -> Path:
     """Return the path to the bundled ``<Housing>-housing-config.json`` template.
 
-    Uses :mod:`importlib.resources` so it works correctly after installation.
     The bundled file is read-only — use :func:`get_user_housing_config_path` to
     obtain a writable user-local copy.
+
+    Parameters
+    ----------
+    housing : str
+        Housing name, e.g. ``"M9"``.
+
+    Returns
+    -------
+    Path
+        Path of the bundled file inside the package directory (it may not
+        exist if no config is bundled for *housing*).
     """
-    filename = f"{housing}-housing-config.json"
-    ref = importlib.resources.files("python_magnetrun") / filename
-    return Path(str(ref))
+    return _PACKAGE_DIR / f"{housing}-housing-config.json"
 
 
 def get_user_housing_config_path(housing: str) -> Path:
@@ -104,12 +118,28 @@ ROLE_TO_FIELD: dict[str, str] = {
     "pigbrother_formula_map": "pigbrother_formula_map",
     "hybrid_formula_map": "hybrid_formula_map",
     "hybrid_voltage_mask_map": "hybrid_voltage_mask_map",
+    "hybrid_session_group_map": "hybrid_session_group_map",
     "reference_gr1_voltage": "reference_gr1_voltage",
     "reference_gr2_voltage": "reference_gr2_voltage",
 }
 
 # Fields that are stored as lists in JSON but tuples in the dataclass
-_TUPLE_FIELDS = {"formats", "voltage_channels_gr1", "voltage_channels_gr2"}
+_TUPLE_FIELDS = {"formats", "voltage_channels_gr1", "voltage_channels_gr2", "versions"}
+
+# Keys of one entry of ``versions``, and fields a version may not override
+_VERSION_KEYS = {"name", "valid_from", "overrides", "comment"}
+_NOT_OVERRIDABLE = {"name", "version", "versions"}
+
+
+def _parse_valid_from(version: dict) -> datetime:
+    """Parse a version's ``valid_from`` (ISO 8601 with a UTC offset)."""
+    start = datetime.fromisoformat(version["valid_from"])
+    if start.utcoffset() is None:
+        raise ValueError(
+            f"version {version.get('name')!r}: valid_from "
+            f"{version['valid_from']!r} needs a UTC offset (e.g. '+01:00')"
+        )
+    return start
 
 # Flow/Rpm/Tin/HP base names used to build the pupitre rename map
 _PUPITRE_FLOW_FIELDS = ("Flow", "Rpm", "Tin", "HP")
@@ -159,6 +189,18 @@ class HousingConfig:
         Pupitre voltage-probe fields associated with GR1.
     voltage_channels_gr2 : tuple[str, ...]
         Pupitre voltage-probe fields associated with GR2.
+    pigbrother_current_map : dict
+        Pupitre current fed by each pigbrother supply group (``"GR1"`` =
+        supplies A1 + A2, ``"GR2"`` = A3 + A4), e.g. ``{"GR1": "IH", "GR2":
+        "IB"}``. Empty (the default): ``reference_gr*_current``. Set in a
+        version when the supplies feed the other magnet while the role
+        fields (taps, hydraulics) are unchanged, as in ``M10-210325``.
+    version : str
+        Name of the wiring version applied by :meth:`at` (``""`` = base).
+    versions : tuple[dict, ...]
+        Wiring changes over time: ``{"name", "valid_from", "overrides",
+        "comment"}`` with ``valid_from`` in ISO 8601 with a UTC offset and
+        ``overrides`` keyed by field name, applied to the base wiring.
 
     Notes
     -----
@@ -185,6 +227,9 @@ class HousingConfig:
     pupitre_formula_map: dict = field(default_factory=dict)
     pigbrother_formula_map: dict = field(default_factory=dict)
 
+    # Pigbrother supply group ("GR1" / "GR2") -> pupitre current; empty = reference_gr*_current
+    pigbrother_current_map: dict = field(default_factory=dict)
+
     # Hybrid reference current channel names in df_hybrid (M8-only; empty = not applicable)
     reference_gr1_hybrid: str = ""
     reference_gr2_hybrid: str = ""
@@ -197,9 +242,86 @@ class HousingConfig:
     # Mapping is housing- and run-dependent — may change between experiments.
     hybrid_voltage_mask_map: dict = field(default_factory=dict)
 
+    # Hybrid current-channel → supply group (EXPERIENCES_LOG ElecGroup) for the
+    # session-log mask (see HybridRun LoadOptions.sessions_log).
+    hybrid_session_group_map: dict = field(default_factory=dict)
+
     # Target aggregate voltage field names for GR1/GR2
     reference_gr1_voltage: str = "UH"
     reference_gr2_voltage: str = "UB"
+
+    # Time-versioned wiring changes, see :meth:`at`. ``version`` is the name of
+    # the version applied ("" = base wiring); ``versions`` holds the history.
+    version: str = ""
+    versions: tuple = field(default_factory=tuple)
+
+    def __post_init__(self) -> None:
+        """Validate ``versions`` (keys, override fields, ``valid_from`` offsets)."""
+        overridable = {f.name for f in dataclasses.fields(self)} - _NOT_OVERRIDABLE
+        seen: set[datetime] = set()
+        for v in self.versions:
+            unknown = set(v) - _VERSION_KEYS
+            missing = {"name", "valid_from", "overrides"} - set(v)
+            if unknown or missing:
+                raise ValueError(
+                    f"HousingConfig {self.name!r}: version {v.get('name')!r} has "
+                    f"unknown key(s) {sorted(unknown)} / missing key(s) {sorted(missing)}"
+                )
+            bad = set(v["overrides"]) - overridable
+            if bad:
+                raise ValueError(
+                    f"HousingConfig {self.name!r}: version {v['name']!r} overrides "
+                    f"non-overridable field(s) {sorted(bad)}"
+                )
+            start = _parse_valid_from(v)
+            if start in seen:
+                raise ValueError(
+                    f"HousingConfig {self.name!r}: two versions share valid_from {start}"
+                )
+            seen.add(start)
+
+    def at(self, when: datetime) -> HousingConfig:
+        """Return the wiring in force at *when*.
+
+        The active version is the one with the latest ``valid_from <= when``;
+        its ``overrides`` are applied to the base wiring. Before the first
+        version, the base wiring is returned unchanged.
+
+        Parameters
+        ----------
+        when : datetime
+            Timezone-aware instant, e.g. the start of a data file.
+
+        Returns
+        -------
+        HousingConfig
+            Copy with the version's overrides applied and ``version`` set, or
+            ``self`` when no version is active.
+
+        Raises
+        ------
+        ValueError
+            If *when* is naive, or if ``self`` is already a resolved version
+            (versions apply to the base wiring only).
+        """
+        if when.tzinfo is None or when.utcoffset() is None:
+            raise ValueError(f"HousingConfig.at: {when!r} has no timezone")
+        if self.version:
+            raise ValueError(
+                f"HousingConfig.at: {self.name!r} is already version "
+                f"{self.version!r}; call at() on the base config"
+            )
+        active = None
+        for v in sorted(self.versions, key=_parse_valid_from):
+            if _parse_valid_from(v) <= when:
+                active = v
+        if active is None:
+            return self
+        overrides = {
+            k: tuple(val) if k in _TUPLE_FIELDS and isinstance(val, list) else val
+            for k, val in active["overrides"].items()
+        }
+        return dataclasses.replace(self, version=active["name"], **overrides)
 
     # ------------------------------------------------------------------
     # Serialization
@@ -229,12 +351,32 @@ class HousingConfig:
     # Role-based lookups (keyed by TDMS reference channel name)
     # ------------------------------------------------------------------
 
+    def _group_current(self, group: str) -> str:
+        """Pupitre current fed by supply group *group* (``"GR1"`` / ``"GR2"``); ``""`` if unknown."""
+        default = {
+            "GR1": self.reference_gr1_current,
+            "GR2": self.reference_gr2_current,
+        }.get(group, "")
+        return self.pigbrother_current_map.get(group, default)
+
     def get_pupitre_channel(self, reference_key: str) -> str:
-        """Return the pupitre current field for a TDMS reference channel."""
-        return {
-            "Référence_GR1": self.reference_gr1_current,
-            "Référence_GR2": self.reference_gr2_current,
-        }.get(reference_key, "")
+        """Return the pupitre current field for a TDMS reference channel.
+
+        Parameters
+        ----------
+        reference_key : str
+            TDMS reference channel, ``"Référence_GR1"`` (supplies A1 + A2) or
+            ``"Référence_GR2"`` (A3 + A4).
+
+        Returns
+        -------
+        str
+            Pupitre current fed by that group (``pigbrother_current_map``,
+            else ``reference_gr*_current``), e.g. ``"IH"``; ``""`` for any
+            other key.
+        """
+        group = {"Référence_GR1": "GR1", "Référence_GR2": "GR2"}.get(reference_key, "")
+        return self._group_current(group)
 
     def get_hybrid_channel(self, reference_key: str) -> str:
         """Return the hybrid current field (in df_hybrid) for a TDMS reference channel."""
@@ -280,11 +422,23 @@ class HousingConfig:
     # ------------------------------------------------------------------
 
     def get_pupitre_current_channel(self, current_key: str) -> str | None:
-        """Return the pupitre current field for a "Courant_GR*" overview key."""
-        return {
-            "Courant_GR1": self.reference_gr1_current,
-            "Courant_GR2": self.reference_gr2_current,
-        }.get(current_key) or None
+        """Return the pupitre current field for a "Courant_GR*" overview key.
+
+        Parameters
+        ----------
+        current_key : str
+            Overview current, ``"Courant_GR1"`` (supplies A1 + A2) or
+            ``"Courant_GR2"`` (A3 + A4).
+
+        Returns
+        -------
+        str or None
+            Pupitre current fed by that group (``pigbrother_current_map``,
+            else ``reference_gr*_current``), e.g. ``"IH"``; ``None`` for any
+            other key or an unset field.
+        """
+        group = {"Courant_GR1": "GR1", "Courant_GR2": "GR2"}.get(current_key, "")
+        return self._group_current(group) or None
 
     def get_pupitre_group_keys(self, group: str) -> list[str]:
         """Return the pupitre column names relevant to a TDMS group."""
@@ -533,6 +687,8 @@ def show_housing_config(config: HousingConfig) -> None:
         print(f"  Pigbrother formulas: {list(config.pigbrother_formula_map)}")
     if config.hybrid_formula_map:
         print(f"  Hybrid formulas: {list(config.hybrid_formula_map)}")
+    for v in config.versions:
+        print(f"  Version {v['name']} from {v['valid_from']}: {v['overrides']}")
 
 
 # ---------------------------------------------------------------------------
@@ -543,11 +699,8 @@ def show_housing_config(config: HousingConfig) -> None:
 def _load_bundled_configs() -> dict[str, HousingConfig]:
     """Load all ``*-housing-config.json`` files bundled with the package."""
     configs: dict[str, HousingConfig] = {}
-    pkg = importlib.resources.files("python_magnetrun")
-    for entry in pkg.iterdir():
+    for entry in sorted(_PACKAGE_DIR.glob("*-housing-config.json")):
         name = entry.name
-        if not name.endswith("-housing-config.json"):
-            continue
         try:
             with entry.open("r", encoding="utf-8") as fh:
                 d = json.load(fh)
@@ -572,6 +725,7 @@ def get_housing_config(
     housing: str,
     json_file: str | Path | None = None,
     overrides: dict | None = None,
+    at: datetime | None = None,
 ) -> HousingConfig:
     """Return the :class:`HousingConfig` for *housing*.
 
@@ -580,7 +734,9 @@ def get_housing_config(
     1. If *json_file* is given, load the base config from that file.
     2. If ``~/.config/magnetrun/<Housing>-housing-config.json`` exists, load it.
     3. Otherwise use the built-in default from :data:`HOUSING_CONFIGS`.
-    4. Apply *overrides* on top (if any).
+    4. If *at* is given, apply the wiring version in force at *at*
+       (:meth:`HousingConfig.at`).
+    5. Apply *overrides* on top (if any).
 
     Parameters
     ----------
@@ -594,6 +750,9 @@ def get_housing_config(
     overrides:
         Optional ``{role: value}`` dict for runtime adjustments.
         Keys are role names from :data:`ROLE_TO_FIELD`.
+    at:
+        Optional timezone-aware instant (e.g. the start of the data). When
+        ``None``, the base wiring is returned, as before versions existed.
 
     Returns
     -------
@@ -604,7 +763,8 @@ def get_housing_config(
     ------
     ValueError
         If *housing* is unknown (no file given), the file's ``name`` field
-        does not match *housing*, or an override key is not a valid role.
+        does not match *housing*, an override key is not a valid role, or
+        *at* is naive.
 
     Examples
     --------
@@ -639,6 +799,9 @@ def get_housing_config(
             )
         else:
             base = HOUSING_CONFIGS[housing]
+
+    if at is not None:
+        base = base.at(at)
 
     if not overrides:
         return base

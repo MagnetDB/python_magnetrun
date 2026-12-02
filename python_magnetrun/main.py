@@ -30,12 +30,14 @@ def main() -> None:
 
     # workflow commands
     from .analysis.cli import register as _r_ana
+    from .analysis.sessions import register as _r_ses
     from .comparison.cli import register as _r_cmp
     from .hybrid.cli import register as _r_hyb
     from .processing.cli import register as _r_proc
     from .runlogs.pigbrother import register as _r_log
 
     _r_ana(sub)
+    _r_ses(sub)
     _r_proc(sub)
     _r_hyb(sub)
     _r_log(sub)
@@ -43,9 +45,11 @@ def main() -> None:
 
     # infrastructure commands (were separate executables)
     from .config_cli import register as _r_cfg
+    from .requests.cirrus_mirror import register as _r_mirror
     from .requests.cli import register as _r_fetch
 
     _r_fetch(sub)
+    _r_mirror(sub)
     _r_cfg(sub)
 
     args = parser.parse_args()

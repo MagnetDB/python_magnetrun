@@ -25,9 +25,11 @@ DIR_ARCHIVE: str = "Fichiers_Archive"
 DIR_DEFAULT: str = "Fichiers_Default"
 DIR_TRIGGER: str = "Fichiers_Manuel_Trig"
 DIR_SPIKE: str = "Fichiers_Spike"
-# Note: lower-case "s", unlike the other Fichiers_* directories above —
-# matches the real on-disk convention.
-DIR_STATS: str = "Fichiers_stats"
+# Pigbrother Stats files (per-signal 1 s statistics), called SignalStats in
+# this package. Note: lower-case "s", unlike the other Fichiers_* directories
+# above — matches the real on-disk convention.
+DIR_SIGNAL_STATS: str = "Fichiers_stats"
+DIR_STATS: str = DIR_SIGNAL_STATS  # deprecated alias of DIR_SIGNAL_STATS
 
 # Mapping from TDMS mode name (2nd underscore-part of filename) to subdirectory name.
 _TDMS_MODE_DIRS: dict[str, str] = {
@@ -36,6 +38,7 @@ _TDMS_MODE_DIRS: dict[str, str] = {
     "Default": DIR_DEFAULT,
     "Spikes": DIR_SPIKE,
     "ManuelTrig": DIR_TRIGGER,
+    "Stats": DIR_SIGNAL_STATS,
 }
 
 # Mapping from the same TDMS mode name to a normalized (lower-case, singular)
@@ -275,6 +278,24 @@ def _tdms_end_from_properties(
     return ""
 
 
+def _archive_end_from_mtime(file: str, start_ftimestamp: str) -> str:
+    """Return the file modification time as end timestamp when plausible, else ``""``.
+
+    Valid for Archive TDMS files only: the file is last written when the
+    acquisition stops, and opening a large one without its ``.tdms_index``
+    takes seconds. Plausible means after the filename start and less than
+    24 h after it.
+    """
+    if not start_ftimestamp:
+        return ""
+    start_dt = datetime.strptime(start_ftimestamp, TIMESTAMP_FORMAT)
+    end_dt = datetime.fromtimestamp(os.path.getmtime(file))
+    if start_dt < end_dt < start_dt + timedelta(hours=24):
+        return end_dt.strftime(TIMESTAMP_FORMAT)
+    logger.debug(f"{file}: implausible mtime {end_dt} for start {start_dt}")
+    return ""
+
+
 def _pupitre_end_from_last_line(file: str, keys: list[str]) -> str:
     """Return end timestamp from the last data row without loading the full file.
 
@@ -333,8 +354,12 @@ def extract_data(
     the file to verify keys and get exact end timestamp.
 
     When *key* is ``None`` and *dry_run* is ``False``, uses lightweight
-    metadata-only paths (TDMS channel properties / last line of pupitre file)
-    to compute the end timestamp without loading full data arrays.
+    metadata-only paths to compute the end timestamp without loading full
+    data arrays: the modification time of Archive TDMS files (when
+    plausible), the TDMS channel properties of other TDMS files, the last
+    line of pupitre files. A pupitre file whose last line gives no end, or
+    one before the start (corrupt tail), is loaded so that the end comes
+    from its valid rows.
 
     Parameters
     ----------
@@ -389,6 +414,16 @@ def extract_data(
                     )
                 _keys = _hdr.columns.tolist()
                 end_ftimestamp = _pupitre_end_from_last_line(file, _keys)
+                if not end_ftimestamp or end_ftimestamp < start_ftimestamp:
+                    logger.info(
+                        f"{file}: last line gives end={end_ftimestamp!r}, loading valid rows"
+                    )
+                    end_ftimestamp = ""
+                    try:
+                        mrun = MagnetRun.fromtxt(housing, assembly, file)
+                    except Exception as exc:  # noqa: BLE001
+                        # best effort: an unloadable file keeps no end, as before
+                        logger.warning(f"{file}: cannot load valid rows ({exc})")
             else:
                 mrun = MagnetRun.fromtxt(housing, assembly, file)
                 logger.info(f"Loaded pupitre file: {file}")
@@ -397,9 +432,12 @@ def extract_data(
         logger.info(f"Parsed TDMS filename: start_ftimestamp={start_ftimestamp}")
         if not dry_run:
             if key is None:
-                end_ftimestamp = _tdms_end_from_properties(
-                    file, start_timestamp, start_ftimestamp
-                )
+                if classify_pigbrother_file(file) == "archive":
+                    end_ftimestamp = _archive_end_from_mtime(file, start_ftimestamp)
+                if not end_ftimestamp:
+                    end_ftimestamp = _tdms_end_from_properties(
+                        file, start_timestamp, start_ftimestamp
+                    )
             else:
                 mrun = MagnetRun.fromtdms(housing, assembly, file)
                 logger.info(f"Loaded TDMS file: {file}")
@@ -449,11 +487,12 @@ def find_files(
     -------
     tuple[str, str, str, str, str, str]
         (pupitre_filter, archive_filter, default_filter, trigger_filter,
-        spike_filter, stats_filter)
-        Each is a glob pattern for finding related files. ``stats_filter``
-        is built from *housing*/*date* directly (not by substituting into
-        the overview filename) and wildcards the whole time portion, since
-        Stats files are timestamped independently of the overview session
+        spike_filter, signal_stats_filter)
+        Each is a glob pattern for finding related files.
+        ``signal_stats_filter`` is built from *housing*/*date* directly (not
+        by substituting into the overview filename) and wildcards the whole
+        time portion, since pigbrother Stats (SignalStats) files are
+        timestamped independently of the overview session
         and some legacy filenames have a stray extra underscore before the
         timestamp (e.g. ``M9_Stats__190304-1459.tdms``).
     """
@@ -488,8 +527,8 @@ def find_files(
     spike_name = filename.replace("Overview", "Spikes")
     spike_filter = f"{spike_datadir}/{spike_name.replace(time, '*.tdms')}"
 
-    stats_datadir = overview_dir.replace("Overview", DIR_STATS)
-    stats_filter = f"{stats_datadir}/{housing}_Stats_*{date}-*.tdms"
+    signal_stats_datadir = overview_dir.replace("Overview", DIR_SIGNAL_STATS)
+    signal_stats_filter = f"{signal_stats_datadir}/{housing}_Stats_*{date}-*.tdms"
 
     return (
         pupitre_filter,
@@ -497,7 +536,7 @@ def find_files(
         default_filter,
         trigger_filter,
         spike_filter,
-        stats_filter,
+        signal_stats_filter,
     )
 
 
@@ -531,10 +570,10 @@ def find_files_from_archive(
     -------
     tuple[str, str, str, str, str]
         (pupitre_filter, default_filter, trigger_filter, spike_filter,
-        stats_filter)
-        Each is a glob pattern for finding related files. ``stats_filter``
-        is built from *housing*/*date* directly and wildcards the whole
-        time portion — see :func:`find_files` for why.
+        signal_stats_filter)
+        Each is a glob pattern for finding related files.
+        ``signal_stats_filter`` is built from *housing*/*date* directly and
+        wildcards the whole time portion — see :func:`find_files` for why.
     """
     logger.info(
         f"find_files_from_archive: archive_file={archive_file}, housing={housing}, "
@@ -564,15 +603,15 @@ def find_files_from_archive(
     spike_name = filename.replace("Archive", "Spikes")
     spike_filter = f"{spike_datadir}/{spike_name.replace(time, '*.tdms')}"
 
-    stats_datadir = archive_dir.replace(DIR_ARCHIVE, DIR_STATS)
-    stats_filter = f"{stats_datadir}/{housing}_Stats_*{date}-*.tdms"
+    signal_stats_datadir = archive_dir.replace(DIR_ARCHIVE, DIR_SIGNAL_STATS)
+    signal_stats_filter = f"{signal_stats_datadir}/{housing}_Stats_*{date}-*.tdms"
 
     return (
         pupitre_filter,
         default_filter,
         trigger_filter,
         spike_filter,
-        stats_filter,
+        signal_stats_filter,
     )
 
 

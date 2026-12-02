@@ -21,11 +21,16 @@ export
              The file is created if it does not exist.
              Existing tables are replaced (``CREATE OR REPLACE``).
 
+    ``--sort-time asc|desc`` orders rows by ``--time-field`` (or the first
+    TIMESTAMP column of each table); tables without one are left unsorted.
+
 view
     Query a MySQL table (or custom SQL) once and render the result as a
     styled table in the terminal using ``rich``.  Use ``--table`` or
     ``--query``, optionally filtered with ``--where``.  ``--limit`` caps
     the number of rows returned (default: 200; use ``--limit 0`` for all rows).
+    ``--sort-time asc|desc`` orders rows by ``--x-field`` (or the first
+    TIMESTAMP column) before the limit is applied; ignored with ``--query``.
 
 plot
     Query a MySQL table (or custom SQL) once and display all selected data as
@@ -128,6 +133,7 @@ Usage
 
     # View most recent 50 rows of measurements as a table
     python mysql_connect.py --mode view --table measurements --limit 50 \\
+        --sort-time desc \\
         --host myhost --user myuser --password mypw --database mydb
 
     # View all rows matching a filter, no row cap
@@ -155,8 +161,10 @@ import sys
 import time
 import webbrowser
 from collections.abc import Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import duckdb
 
@@ -168,6 +176,8 @@ _DEFAULT_HOST = "localhost"
 _DEFAULT_PORT = 3306
 _DEFAULT_OUTPUT = "magnetdb_mysql.duckdb"
 _DEFAULT_OUTPUT_DIR = "."
+# Time zone of the naive TIMESTAMP columns stored in the MySQL database.
+_SOURCE_TZ = "Europe/Paris"
 
 
 # ---------------------------------------------------------------------------
@@ -316,6 +326,16 @@ def _auto_x_field(cols: Sequence[tuple[str, Any]]) -> str | None:
     return None
 
 
+def _time_sort_column(
+    con: duckdb.DuckDBPyConnection, table: str, override: str | None
+) -> str | None:
+    """Return *override* if it is a column of *table*, else the first TIMESTAMP column (or None)."""
+    cols = [(c[0], c[1]) for c in describe_table(con, table)]
+    if override:
+        return override if override in [name for name, _ in cols] else None
+    return _auto_x_field(cols)
+
+
 def list_numeric_columns(
     con: duckdb.DuckDBPyConnection, table: str
 ) -> list[tuple[str, str]]:
@@ -404,8 +424,43 @@ def _build_export_select(
     return sql
 
 
+def _utc_select(select_sql: str, columns: list[str]) -> str:
+    """Wrap *select_sql* so that *columns* are converted from local time to naive UTC.
+
+    Parameters
+    ----------
+    select_sql : str
+        Export query whose naive TIMESTAMP *columns* hold ``_SOURCE_TZ`` local time.
+    columns : list of str
+        Columns to convert; other columns are passed through unchanged.
+
+    Returns
+    -------
+    str
+        *select_sql* unchanged if *columns* is empty, else a ``SELECT * REPLACE``
+        wrapper keeping the column names and order.
+    """
+    if not columns:
+        return select_sql
+    replace = ", ".join(
+        f"timezone('UTC', timezone('{_SOURCE_TZ}', \"{c}\")) AS \"{c}\"" for c in columns
+    )
+    return f"SELECT * REPLACE ({replace}) FROM ({select_sql})"
+
+
+def _utc_to_local(value: str | None) -> str | None:
+    """Convert a naive-UTC ISO datetime string to naive ``_SOURCE_TZ`` local time."""
+    if value is None:
+        return None
+    dt = datetime.fromisoformat(value).replace(tzinfo=UTC).astimezone(ZoneInfo(_SOURCE_TZ))
+    return dt.replace(tzinfo=None).isoformat(sep=" ")
+
+
 def mode_export(args: argparse.Namespace) -> None:
     """Export MySQL tables to a local file (CSV, Parquet, or DuckDB).
+
+    With ``args.utc``, naive TIMESTAMP columns (assumed ``_SOURCE_TZ`` local
+    time) are written as naive UTC, and ``--start``/``--end`` are read as UTC.
 
     Parameters
     ----------
@@ -494,13 +549,39 @@ def mode_export(args: argparse.Namespace) -> None:
     if args.verbose:
         print(f"Exporting {len(tables)} table(s): {', '.join(tables)}")
 
+    # --start/--end are UTC with --utc; filter on the raw local column so the
+    # condition can still be pushed down to MySQL.
+    start, end = args.start, args.end
+    if args.utc:
+        start, end = _utc_to_local(start), _utc_to_local(end)
+
     for table in tables:
         if filtered:
             select_sql = _build_export_select(
-                table, export_fields, time_field, args.start, args.end
+                table, export_fields, time_field, start, end
             )
         else:
             select_sql = f"SELECT * FROM mysqldb.{table}"
+
+        if args.utc:
+            utc_cols = [
+                c[0]
+                for c in describe_table(con, table)
+                if str(c[1]).upper().strip() == "TIMESTAMP"
+                and (not export_fields or c[0] in export_fields)
+            ]
+            select_sql = _utc_select(select_sql, utc_cols)
+
+        if args.sort_time:
+            sort_col = _time_sort_column(con, table, time_field)
+            if sort_col:
+                select_sql += f" ORDER BY {sort_col} {args.sort_time.upper()}"
+            else:
+                print(
+                    f"Warning: no timestamp column in '{table}'; "
+                    "--sort-time ignored, rows left unsorted.",
+                    file=sys.stderr,
+                )
 
         if args.verbose:
             print(f"  SQL: {select_sql}")
@@ -549,8 +630,10 @@ def mode_export(args: argparse.Namespace) -> None:
 def mode_view(args: argparse.Namespace) -> None:
     """Display query results as a rich table in the terminal.
 
-    Uses ``--table`` / ``--query``, ``--fields``, ``--where``, and ``--limit``
-    from the CLI.  ``--limit 0`` means no row cap (show everything).
+    Uses ``--table`` / ``--query``, ``--fields``, ``--where``, ``--limit``
+    and ``--sort-time`` from the CLI.  ``--limit 0`` means no row cap (show
+    everything).  ``--sort-time`` orders by ``--x-field`` or, if omitted, the
+    first TIMESTAMP column; it is ignored with ``--query``.
     """
     try:
         from rich.console import Console
@@ -569,11 +652,27 @@ def mode_view(args: argparse.Namespace) -> None:
 
     if args.query:
         sql = args.query
+        if args.sort_time:
+            print(
+                "Warning: --sort-time is ignored with --query; "
+                "add ORDER BY to your SQL instead.",
+                file=sys.stderr,
+            )
     else:
         field_list = ", ".join(args.fields) if args.fields else "*"
         sql = f"SELECT {field_list} FROM mysqldb.{args.table}"
         if args.where:
             sql += f" WHERE {args.where}"
+        if args.sort_time:
+            sort_col = _time_sort_column(con, args.table, args.x_field)
+            if sort_col:
+                sql += f" ORDER BY {sort_col} {args.sort_time.upper()}"
+            else:
+                print(
+                    f"Warning: no timestamp column in '{args.table}'; "
+                    "--sort-time ignored, rows left unsorted.",
+                    file=sys.stderr,
+                )
         view_limit = args.limit if args.limit is not None else 200
         if view_limit > 0:
             sql += f" LIMIT {view_limit}"
@@ -2448,6 +2547,17 @@ def parse_args() -> argparse.Namespace:
         dest="list_databases",
         help="list all databases on MYSQL_HOST and exit (--database is not required)",
     )
+    parser.add_argument(
+        "--sort-time",
+        choices=["asc", "desc"],
+        default=None,
+        dest="sort_time",
+        help=(
+            "--mode view/export only: sort rows by a timestamp column "
+            "(--x-field for view, --time-field for export, else the first "
+            "TIMESTAMP column); tables without one are left unsorted"
+        ),
+    )
 
     # Connection parameters
     conn = parser.add_argument_group("MySQL connection")
@@ -2541,6 +2651,17 @@ def parse_args() -> argparse.Namespace:
         "--end",
         metavar="DATETIME",
         help="end of time range, ISO 8601, e.g. '2024-01-15 20:00:00'",
+    )
+    exp.add_argument(
+        "--utc",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            f"write naive TIMESTAMP columns as naive UTC, converted from {_SOURCE_TZ} "
+            "local time; --start/--end are then read as UTC (default: on). "
+            "Text columns holding times (e.g. EXPERIENCES_LOG HStart/HStop) are "
+            "not converted. --no-utc keeps local time"
+        ),
     )
 
     # Poll / plot options

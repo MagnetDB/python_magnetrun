@@ -28,7 +28,9 @@ dependencies = [
     "numpy>=2.2.4",
     "scipy>=1.14.1",
     "pandas>=2.2.3,<3.0",
-    "nptdms>=1.7.0",
+    "nptdms @ git+https://github.com/Trophime/npTDMS.git@cc79e1be",
+    "polars>=1.0",
+    "narwhals>=1.0",
     "pint>=0.17",
     "requests>=2.32.3",
     "statsmodels>=0.14.4",
@@ -141,6 +143,10 @@ target-version = "py311"
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B", "SIM", "BLE"]
 ignore = ["E501", "W293", "F841"]
+
+[tool.bandit]
+exclude_dirs = ["tests", "examples", "notebooks", "marimo", "docs", "rustfs", "python_magnetcooling"]
+skips = ["B101"]  # assert_used
 
 [tool.mypy]
 python_version = "3.11"

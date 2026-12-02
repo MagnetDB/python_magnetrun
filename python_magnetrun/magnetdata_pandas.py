@@ -17,7 +17,6 @@ import pandas as pd
 from natsort import natsorted
 
 from .magnetdata_base import DataType, MagnetDataBase
-from .utils.files import _open_text_with_fallback
 from .utils.timestamps import parse_filename_timestamp
 from .utils.timezone import (
     local_to_utc_naive,
@@ -95,6 +94,8 @@ class PandasMagnetData(MagnetDataBase):
         )
         self._data_loaded: bool = len(self._data) > 1
         self._read_kwargs: dict = _read_kwargs or {}
+        self._tail_truncated: bool = False
+        self._rows_dropped: int = 0
         super().__init__(filename, Groups, Keys, defs_file=defs_file)
         dt = parse_filename_timestamp(filename)  # in local time
         self.start_timestamp = pd.Timestamp(dt) if dt is not None else None
@@ -125,16 +126,28 @@ class PandasMagnetData(MagnetDataBase):
         """Load the full file from disk on first data access.
 
         Uses ``_read_kwargs`` stored at construction time to reproduce the
-        original ``pd.read_csv`` call.  Subsequent calls are no-ops.
+        original ``pd.read_csv`` call, then drops the rows from the first
+        corrupt timestamp on (see
+        :func:`~python_magnetrun.utils.validation.count_valid_pupitre_rows`).
+        Subsequent calls are no-ops.
         """
         if self._data_loaded:
             return
         if not self._read_kwargs:
             return
-        with _open_text_with_fallback(self.FileName) as f:
-            df = pd.read_csv(f, **self._read_kwargs)
-        from .utils.validation import FileFormatError
+        from .readers.csv_readers import PupitreReader
+        from .utils.validation import FileFormatError, count_valid_pupitre_rows
 
+        df, n_cut = PupitreReader().read_csv_decoded(self.FileName, **self._read_kwargs)
+        n_valid = count_valid_pupitre_rows(df["Date"], df["Time"])
+        self._rows_dropped = n_cut + len(df) - n_valid
+        if self._rows_dropped:
+            logger.warning(
+                "%s: dropped %d rows from the first corrupt timestamp on",
+                self.FileName,
+                self._rows_dropped,
+            )
+        df = df.iloc[:n_valid]
         if df.empty:
             raise FileFormatError(
                 f"{self.FileName}: no data rows found (header-only file)"
@@ -143,6 +156,33 @@ class PandasMagnetData(MagnetDataBase):
         self.Data = df
         self.Keys = _dataframe_keys(df)
         logger.debug(f"_ensure_data_loaded: loaded {self.FileName} ({len(df)} rows)")
+
+    # --- file integrity ----------------------------------------------
+
+    @property
+    def rows_dropped(self) -> int:
+        """Rows dropped from a corrupt file tail when the data was loaded.
+
+        Returns
+        -------
+        int
+            Number of rows dropped; triggers the lazy load.
+        """
+        self._ensure_data_loaded()
+        return self._rows_dropped
+
+    @property
+    def truncated(self) -> bool:
+        """Whether the source file is truncated or has a corrupt tail.
+
+        Returns
+        -------
+        bool
+            ``True`` if the file does not end cleanly (see
+            :func:`~python_magnetrun.utils.validation.check_pupitre_truncation`)
+            or rows were dropped on load; triggers the lazy load.
+        """
+        return self._tail_truncated or self.rows_dropped > 0
 
     # --- abstract property -------------------------------------------
 
@@ -455,12 +495,15 @@ class PandasMagnetData(MagnetDataBase):
         keys_to_rename: dict[str, str] | None = None,
         keys_to_add: dict[str, dict[str, Any]] | None = None,
         debug: bool = False,
+        drop_redundant_columns: bool = True,
     ) -> int:
         """Apply ETL transformations (add, rename, remove columns) and normalise the DataFrame.
 
-        After the explicit operations the method also drops all-zero columns
-        (except those in a protected set such as flow/rpm/pressure channels)
-        and exact-duplicate columns.
+        After the explicit operations the method removes rows with a
+        duplicated ``t`` and, when *drop_redundant_columns* is ``True``, drops
+        all-zero columns (except those in a protected set such as
+        flow/rpm/pressure channels) and exact-duplicate columns (except
+        ``Ucoil*``, the protected set and the keys of *keys_to_add*).
 
         Parameters
         ----------
@@ -473,6 +516,10 @@ class PandasMagnetData(MagnetDataBase):
             :meth:`addData`.
         debug : bool
             Emit extra debug log messages when ``True``.
+        drop_redundant_columns : bool
+            Drop all-zero and duplicate columns (default ``True``); the
+            spec-driven ETL (:func:`~python_magnetrun.runetl.prepare_pupitre`)
+            passes ``False``.
 
         Returns
         -------
@@ -538,6 +585,9 @@ class PandasMagnetData(MagnetDataBase):
             self.Data = find_duplicates(self.Data, self.FileName, "t")
             self.Keys = _dataframe_keys(self.Data)
 
+        if not drop_redundant_columns:
+            return 0
+
         import re
 
         Fkeys = set(
@@ -571,12 +621,16 @@ class PandasMagnetData(MagnetDataBase):
             self.Data = self.Data.drop(empty_cols, axis=1)
             self.Keys = _dataframe_keys(self.Data)
 
+        # Columns explicitly added (e.g. UB = Ucoil14) are kept even when they
+        # duplicate their single source column.
         dropped_columns = _get_duplicate_columns(self.Data)
         really_dropped_columns = natsorted(
             [
                 col
                 for col in dropped_columns
-                if not col.startswith("Ucoil") and col not in Fkeys
+                if not col.startswith("Ucoil")
+                and col not in Fkeys
+                and col not in (keys_to_add or {})
             ]
         )
         logger.info(
@@ -1503,8 +1557,9 @@ class PandasMagnetData(MagnetDataBase):
         if stub.empty:
             raise FileFormatError(f"{name}: no data rows found (header-only file)")
         Keys = _dataframe_keys(stub)
-        check_pupitre_truncation(name, Keys)
-        return cls(name, {}, Keys, stub, defs_file=defs_file, _read_kwargs=reader.read_kwargs())
+        mdata = cls(name, {}, Keys, stub, defs_file=defs_file, _read_kwargs=reader.read_kwargs())
+        mdata._tail_truncated = check_pupitre_truncation(name, Keys)
+        return mdata
 
     @classmethod
     def fromcsv(cls, name: str, defs_file: str | None = None) -> PandasMagnetData:

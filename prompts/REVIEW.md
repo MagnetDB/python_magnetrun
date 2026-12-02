@@ -187,6 +187,52 @@ caching), and returns the element-wise sum.  Only `+` is supported; other operat
 `NotImplementedError`.  See [`prompts/hybrid-formula-key-resolution.plan.md`](hybrid-formula-key-resolution.plan.md)
 and `tests/test_hybrid_formula_resolution.py`.
 
+**16. `MagnetRun.getData()` raises immediately when called with no arguments** *(minor — open)*
+
+Default signature is `getData(self, key: str = "", downsample=None)`
+([MagnetRun.py:477](python_magnetrun/MagnetRun.py#L477)), which delegates to
+`MagnetData.getData(key, ...)`. Both `PandasMagnetData` and `PolarsMagnetData` treat `""` as a
+column name to select, and `""` is never a real column — so `mrun.getData()` with no arguments
+raises `KeyError` before returning anything, regardless of backend. Confirmed by reproducing
+against a real `PandasMagnetData` fixture. At least one real call site,
+`processing/filters.py`'s `df = mrun.getData()`, is dead code as a result. Found as a byproduct
+of the narwhals-migration audit ([`prompts/narwhals-downstream-consumers.plan.md`](narwhals-downstream-consumers.plan.md))
+but is pre-existing and backend-independent, not a regression from that work.
+
+**17. `commands/select.py::convert_to_csv()` calls a method that doesn't exist** *(minor — open)*
+
+`mdata.to_csv(file_name, sep="\t", index=False, header=True)`
+([commands/select.py:152](python_magnetrun/commands/select.py#L152)) calls `.to_csv()` directly
+on the `MagnetDataBase` object itself, not a DataFrame. No such method exists on
+`MagnetDataBase`, `PandasMagnetData`, or `PolarsMagnetData` — this branch raises
+`AttributeError` whenever `convert_to_csv()` is reached for pupitre data, for any backend.
+Also found via the narwhals-migration audit; same category as item 16.
+
+**18. `processing/plateaux.py::plateaus()` uses a meaningless index for TDMS timestamps** *(minor — open)*
+
+The TDMS branch does `t0 = df.index[0]`, `t1 = df.index[-1]`
+([processing/plateaux.py:224-225](python_magnetrun/processing/plateaux.py#L224-L225)),
+then later calls `t0.strftime(...)`. `t`/`timestamp` have always been stored as regular
+*columns* on TDMS group DataFrames (via `addTdmsTime`/`addTdmsTimestamp`), never as the
+DataFrame's index — so `df.index` is always a plain `0, 1, 2, …` positional index,
+regardless of backend. `t0` ends up an `int`, and `.strftime()` raises `AttributeError`.
+This would have failed identically with the pre-migration pandas-backed `TdmsMagnetData`
+too; confirmed pre-existing, not a regression. Has zero test coverage — `tests/test-plateau.py`
+only exercises `nplateaus()` (a different function) via a pupitre file, never `plateaus()`'s
+TDMS branch. Found while validating the TDMS→Polars migration
+([mrun-cache-implementation.plan.md](mrun-cache-implementation.plan.md) Phase 1+2b-tdms).
+
+**19. `TdmsMagnetData.stats(key=...)` can't tabulate a single-channel result** *(minor — open)*
+
+`tabulate(described, headers="keys", tablefmt="psql")`
+([magnetdata_tdms.py](python_magnetrun/magnetdata_tdms.py), in `stats()`) where `described`
+is a `pandas.Series.describe()` result — `tabulate` raises
+`TypeError: 'numpy.float64' object is not iterable` when handed a bare Series this way,
+independent of Polars: reproduced with pure pandas, no TDMS/Polars code involved at all.
+The `stats(key=None)` branch (all groups) is unaffected — it passes `.values` + explicit
+headers, a different calling convention that works correctly. Found while validating the
+TDMS→Polars migration; same discovery method as item 18.
+
 ---
 
 ## Code Duplication Summary

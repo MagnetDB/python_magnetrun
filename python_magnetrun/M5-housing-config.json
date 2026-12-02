@@ -13,13 +13,13 @@
   "voltage_channels_gr1": ["Ucoil1", "Ucoil2"],
   "voltage_channels_gr2": [],
   "reference_gr1_voltage": "UB",
-  "reference_gr2_voltage": "UH",
+  "reference_gr2_voltage": "",
   "pupitre_formula_map": {
     "IB": {
       "formula": "IB = Idcct1 + Idcct2",
       "symbol": "I_B",
       "unit": "ampere",
-      "label": "Lower Coil Current",
+      "label": "Bitter Coil Current",
       "description": "Lower coil current sum from DCCT sensors"
     }
   },
@@ -32,5 +32,14 @@
       "description": "Group 1 reference current sum from power supply outputs"
     }
   },
-  "hybrid_formula_map": {}
+  "hybrid_formula_map": {},
+  "_comment_versions": "Wiring changes over time, applied to the fields above by HousingConfig.at().",
+  "versions": [
+    {
+      "name": "M5-140101",
+      "valid_from": "2014-01-01T08:00:00+01:00",
+      "comment": "Base wiring, from the first assembly commissioned in this housing (assemblies.commissioned_at).",
+      "overrides": {}
+    }
+  ]
 }

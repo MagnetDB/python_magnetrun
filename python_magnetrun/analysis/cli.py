@@ -58,6 +58,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import sys
+from datetime import UTC
 from pathlib import Path
 from typing import cast
 
@@ -172,8 +173,10 @@ def _load_records(input_files, config, parsed_args, housing, logger):
                     f"Determined housing: {housing} from filename: {input_file}"
                 )
 
-                housing_config = get_housing_config(housing)
-                analysis_cfg = AnalysisConfig.for_housing(housing)
+                # wiring in force at the run start (t0 is naive UTC)
+                at = record.t0.replace(tzinfo=UTC) if record.t0 else None
+                housing_config = get_housing_config(housing, at=at)
+                analysis_cfg = AnalysisConfig.for_housing(housing, at=at)
                 channel_map = analysis_cfg.channels
 
                 channels_dict = channel_map.to_dict()
@@ -253,6 +256,7 @@ def _load_records(input_files, config, parsed_args, housing, logger):
                             "default": ", ".join(s.default),
                             "trigger": ", ".join(s.trigger),
                             "spike": ", ".join(s.spike),
+                            "signal_stats": ", ".join(s.signal_stats),
                             "hybrid_kHz": ", ".join(s.hybrid_kHz),
                             "hybrid_rms": ", ".join(s.hybrid_rms),
                             "hybrid_trigger": ", ".join(s.hybrid_trigger),
@@ -286,7 +290,7 @@ def _load_records(input_files, config, parsed_args, housing, logger):
 
         list_cols = [
             "overview", "archive", "pupitre",
-            "default", "trigger", "spike",
+            "default", "trigger", "spike", "signal_stats",
             "hybrid_kHz", "hybrid_rms", "hybrid_trigger", "hybrid_vprocess",
             "pigbrother_runlog", "pupitre_runlog",
         ]

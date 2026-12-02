@@ -23,14 +23,14 @@
       "formula": "IH = Idcct3 + Idcct4",
       "symbol": "I_H",
       "unit": "ampere",
-      "label": "Upper Coil Current",
+      "label": "Insert Coil Current",
       "description": "Upper coil current sum from DCCT sensors"
     },
     "IB": {
       "formula": "IB = Idcct1 + Idcct2",
       "symbol": "I_B",
       "unit": "ampere",
-      "label": "Lower Coil Current",
+      "label": "Bitter Coil Current",
       "description": "Lower coil current sum from DCCT sensors"
     }
   },
@@ -72,5 +72,44 @@
       "FEPC-AUX-LNCMI/ALIM1_J2": "FEPC-AUX-LNCMI/BITTER_V2",
       "FEPC-AUX-LNCMI/ALIM2_J1": "FEPC-AUX-LNCMI/PH_V14",
       "FEPC-AUX-LNCMI/ALIM2_J2": "FEPC-AUX-LNCMI/PH_V14"
-  }
+  },
+  "_comment_session_group": "Hybrid current channel → supply group (EXPERIENCES_LOG ElecGroup). With a sessions log, the current is kept only inside a session of this housing on that group; the voltage mask is the fallback.",
+  "hybrid_session_group_map": {
+      "FEPC-AUX-LNCMI/ALIM1_J1": 1,
+      "FEPC-AUX-LNCMI/ALIM1_J2": 1,
+      "FEPC-AUX-LNCMI/ALIM2_J1": 2,
+      "FEPC-AUX-LNCMI/ALIM2_J2": 2
+  },
+  "_comment_versions": "Wiring changes over time, applied to the fields above by HousingConfig.at(). valid_from = start of the first pupitre file with the new wiring.",
+  "versions": [
+    {
+      "name": "M8-211225",
+      "valid_from": "2021-12-25T08:00:00+01:00",
+      "comment": "From the first assembly commissioned in this housing (assemblies.commissioned_at; M8_A211225_00, Hybrid + M8Bitters, no insert). 12-slot pupitre (stale header HL-28_1_BI04_1_BE02_1_13/05/2014): M8Bitters read on Ucoil11/Ucoil12 (Icoil11/12 = IB), no Ucoil13-16 columns.",
+      "overrides": {
+        "voltage_channels_gr1": ["Ucoil11", "Ucoil12"],
+        "voltage_channels_gr2": [
+          "Ucoil1", "Ucoil2", "Ucoil3", "Ucoil4", "Ucoil5",
+          "Ucoil6", "Ucoil7", "Ucoil8", "Ucoil9", "Ucoil10"
+        ]
+      }
+    },
+    {
+      "name": "M8-230913",
+      "valid_from": "2023-09-13T13:48:50+02:00",
+      "comment": "Back to the base wiring from the first 16-slot pupitre file (header M23012001), 2023.09.13 - 13:48:50: insert on Ucoil1-7, M8Bitters on Ucoil15/Ucoil16.",
+      "overrides": {}
+    },
+    {
+      "name": "M8-260305",
+      "valid_from": "2026-03-05T17:21:09+01:00",
+      "comment": "M8Bitters read on a single tap Ucoil14 (pupitre header slot 14), Ucoil15-16 empty; expected wiring is Ucoil15/Ucoil16.",
+      "overrides": {
+        "voltage_channels_gr1": ["Ucoil14"],
+        "voltage_channels_gr2": ["Ucoil1", "Ucoil2", "Ucoil3", "Ucoil4", "Ucoil5",
+                                 "Ucoil6", "Ucoil7", "Ucoil8", "Ucoil9", "Ucoil10",
+                                 "Ucoil11", "Ucoil12", "Ucoil13"]
+      }
+    }
+  ]
 }
