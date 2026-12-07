@@ -320,6 +320,18 @@ class TestFieldFileValues:
         values = field_file_values(_pupitre(400, 900), _overview_field(1.02), LAG, 1.0)
         assert values["scale"] == pytest.approx(0.02, rel=1e-3)
 
+    def test_reversed_polarity_is_not_a_mismatch(self):
+        """pigbrother gives a negative field when the polarity is reversed, the pupitre never does."""
+        values = field_file_values(_pupitre(400, 900), _overview_field(-1.0), LAG, 1.0)
+        assert values["scale"] == pytest.approx(0.0, abs=1e-6)
+        assert values["time"] == pytest.approx(0.0, abs=1e-6)
+
+    def test_polarity_changed_within_the_file(self):
+        other = _overview_field()
+        other.loc[other.index >= 600, "Field"] *= -1
+        values = field_file_values(_pupitre(400, 900), other, LAG, 1.0)
+        assert values["time"] == pytest.approx(0.0, abs=1e-2)
+
     def test_without_lag_the_time_value_grows(self):
         values = field_file_values(_pupitre(400, 900), _overview_field(), 0.0, 1.0)
         assert values["time"] > 0.05

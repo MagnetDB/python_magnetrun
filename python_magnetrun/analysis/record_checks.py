@@ -12,11 +12,12 @@ caller, ``to_duckdb/check_overview_records.py``):
   their bare channel name (``Tension_A1``); see :func:`overview_names`.
 - **Field cross-check** (``kind: "cross"``): pupitre ``Field`` against the
   Overview ``Champ_magn``, both computed from the factors in use, so they
-  should agree. The pigbrother clock drift is removed from each Overview
-  file (:data:`PIGBROTHER_CLOCK_RATIO`), then one clock lag is fitted per
-  pupitre file (:func:`pupitre_lag`), and
-  per file (:func:`field_file_values`) over the rows where
-  ``|Field| > min_field``:
+  should agree. Absolute values are compared: the pigbrother field is
+  negative when the polarity is reversed, the pupitre field never is. The
+  pigbrother clock drift is removed from each Overview file
+  (:data:`PIGBROTHER_CLOCK_RATIO`), one clock lag is fitted per pupitre file
+  (:func:`pupitre_lag`), then per file (:func:`field_file_values`), over the
+  rows where ``|Field| > min_field``:
 
   - ``Field_scale`` = ``|median(Overview / pupitre) − 1|``: a different
     field factor in one of the two systems;
@@ -56,8 +57,8 @@ logger = logging.getLogger("python_magnetrun.analysis.record_checks")
 FIELD_MIN_T = 1.0
 #: Tolerance of ``Field_scale`` (relative, 0.5 %).
 FIELD_SCALE_TOL = 0.005
-#: Tolerance of ``Field_time`` (relative); ``None``: value recorded, not judged.
-FIELD_TIME_TOL: float | None = None
+#: Tolerance of ``Field_time`` (relative, 1 %).
+FIELD_TIME_TOL = 0.01
 
 #: Time elapsed in a pigbrother file / true time. The declared ``wf_increment`` is
 #: 0.1732 % too long (about 4808 Hz sampled, 4800 Hz declared): measured on current
@@ -354,7 +355,7 @@ def field_file_values(
     lag_s: float,
     min_field: float = FIELD_MIN_T,
 ) -> dict[str, Any]:
-    """Field cross-check values of one pupitre file.
+    """Field cross-check values of one pupitre file, on absolute fields.
 
     Parameters
     ----------
@@ -383,6 +384,8 @@ def field_file_values(
     if len(corrected) < 2 or len(other) < 2:
         out["reason"] = "no Field data"
         return out
+    # absolute before interpolating: no false zero between two samples of opposite sign
+    corrected["Field"], other["Field"] = corrected["Field"].abs(), other["Field"].abs()
     actual, predicted = _interpolate_onto(corrected, "Field", other, "Field")
     if len(actual) == 0:
         out["reason"] = "no time overlap"
@@ -390,14 +393,14 @@ def field_file_values(
     if not np.any(predicted):
         out["reason"] = "Overview field is zero"
         return out
-    mask = np.abs(actual) > min_field
+    mask = actual > min_field
     out["n"] = int(mask.sum())
     if not out["n"]:
         out["reason"] = f"no rows above {min_field:g} T"
         return out
     a, p = actual[mask], predicted[mask]
     out["scale"] = float(abs(np.median(p / a) - 1.0))
-    out["time"] = float(np.quantile(np.abs(p - a) / np.abs(a), 0.95))
+    out["time"] = float(np.quantile(np.abs(p - a) / a, 0.95))
     return out
 
 
