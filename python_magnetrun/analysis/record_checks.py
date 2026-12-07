@@ -12,7 +12,9 @@ caller, ``to_duckdb/check_overview_records.py``):
   their bare channel name (``Tension_A1``); see :func:`overview_names`.
 - **Field cross-check** (``kind: "cross"``): pupitre ``Field`` against the
   Overview ``Champ_magn``, both computed from the factors in use, so they
-  should agree. One clock lag per pupitre file (:func:`pupitre_lag`), then
+  should agree. The pigbrother clock drift is removed from each Overview
+  file (:data:`PIGBROTHER_CLOCK_RATIO`), then one clock lag is fitted per
+  pupitre file (:func:`pupitre_lag`), and
   per file (:func:`field_file_values`) over the rows where
   ``|Field| > min_field``:
 
@@ -29,7 +31,6 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from pathlib import Path
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -41,7 +42,6 @@ from .field_comparison import (
     _convert_units,
     _interpolate_onto,
     _load_overview_channel_map,
-    compute_reference_lag,
     discover_pupitre_pigbrother_fields,
 )
 from .loaders import FileSet, load_files_data
@@ -59,6 +59,21 @@ FIELD_SCALE_TOL = 0.005
 #: Tolerance of ``Field_time`` (relative); ``None``: value recorded, not judged.
 FIELD_TIME_TOL: float | None = None
 
+#: Time elapsed in a pigbrother file / true time. The declared ``wf_increment`` is
+#: 0.1732 % too long (about 4808 Hz sampled, 4800 Hz declared): measured on current
+#: ramps against Cirrus, dmesg and pupitre, and on the 50 Hz mains in raw TDMS files.
+PIGBROTHER_CLOCK_RATIO = 1.001732
+#: Half-width of the lag search [s].
+LAG_SEARCH_S = 600.0
+#: Centres [s] of the second search: summer time missing on one of the two clocks.
+LAG_HOUR_CENTRES_S = (3600.0, -3600.0)
+#: A fit is accepted when its residual is at most this fraction of the current range.
+LAG_MAX_RESIDUAL = 0.02
+#: Smallest current variation [A] that determines a lag.
+LAG_MIN_RANGE_A = 500.0
+#: Overview samples further apart than this [s] are not interpolated (gap between files).
+_MAX_GAP_S = 5.0
+
 _PUPITRE_KEYS = ["Field", *REFERENCE_LAG_KEYS]
 
 
@@ -69,9 +84,9 @@ class OverviewChannel:
     Attributes
     ----------
     group : str
-        TDMS group name, as in the file.
+        TDMS group name, as given by the TDMS reader (:func:`_normalise`).
     channel : str
-        TDMS channel name, as in the file.
+        TDMS channel name, as given by the TDMS reader.
     unit : str, optional
         Unit of the channel (``pigbrother-defs.json``), for an aliased channel.
     target_unit : str, optional
@@ -86,8 +101,12 @@ class OverviewChannel:
 
 
 def _normalise(name: str) -> str:
-    """TDMS name with spaces replaced by ``_`` (``Champ magn`` → ``Champ_magn``)."""
-    return name.replace(" ", "_")
+    """Name the TDMS reader gives to a group or channel (``magnetdata._fromtdms``).
+
+    ``Champ magn`` → ``Champ_magn``; ``Courants et Ref. Alimentations`` (files
+    before late 2021) → ``Courants_Alimentations``.
+    """
+    return name.replace(" ", "_").replace("_et_Ref.", "")
 
 
 def overview_names(
@@ -120,16 +139,16 @@ def overview_names(
     }
     names: dict[str, OverviewChannel] = {}
     bare: dict[str, list[OverviewChannel]] = {}
-    for group in sorted(channel_map):
-        for channel in sorted(channel_map[group]):
-            name = _normalise(channel)
-            af = aliases.get((_normalise(group), name))
+    for raw_group in sorted(channel_map):
+        group = _normalise(raw_group)
+        for name in sorted({_normalise(channel) for channel in channel_map[raw_group]}):
+            af = aliases.get((group, name))
             if af is not None:
                 names[af.pupitre_key] = OverviewChannel(
-                    group, channel, af.pigbrother_unit, af.pupitre_unit
+                    group, name, af.pigbrother_unit, af.pupitre_unit
                 )
             elif name.isidentifier():
-                bare.setdefault(name, []).append(OverviewChannel(group, channel))
+                bare.setdefault(name, []).append(OverviewChannel(group, name))
     for name, entries in bare.items():
         if len(entries) == 1 and name not in names:
             names[name] = entries[0]
@@ -146,7 +165,7 @@ def overview_frame(
     Parameters
     ----------
     group_frames : dict[str, :class:`~pandas.DataFrame`]
-        Loaded TDMS groups (``timestamp`` + channels), by group name as in the file.
+        Loaded TDMS groups (``timestamp`` + channels), by reader group name.
     names : dict[str, OverviewChannel]
         From :func:`overview_names`.
     wanted : list[str]
@@ -233,60 +252,100 @@ def overview_rule_checks(frame: pd.DataFrame, rules: list[dict]) -> list[dict]:
     return results
 
 
-def pupitre_lag(
-    pupitre_df: pd.DataFrame, reference_df: pd.DataFrame, record_name: str
-) -> dict[str, Any]:
-    """Clock lag of one pupitre file against the Overview.
+def _lag_residual(
+    lag: float, tp: np.ndarray, yp: np.ndarray, to: np.ndarray, yo: np.ndarray
+) -> tuple[float, float]:
+    """Residual of one lag: (rms / current range, rms [A]); ``inf`` when too little is compared."""
+    x = tp - lag
+    i = np.searchsorted(to, x)
+    ok = (i > 0) & (i < len(to))
+    ok[ok] = to[i[ok]] - to[i[ok] - 1] <= _MAX_GAP_S
+    if ok.sum() < 0.5 * min(len(tp), len(to)):
+        return np.inf, np.inf
+    span = float(np.ptp(yp[ok]))
+    if span < LAG_MIN_RANGE_A:
+        return np.inf, np.inf
+    rms = float(np.sqrt(np.mean((np.interp(x[ok], to, yo) - yp[ok]) ** 2)))
+    return rms / span, rms
 
-    The Overview is cropped to the pupitre file's time window first:
-    ``resample_1s`` correlates index positions, so both slices must start
-    at the same nominal time.
+
+def _best_lag(centre: float, *signals: np.ndarray) -> tuple[float, float, float]:
+    """Least-squares lag within ``LAG_SEARCH_S`` of *centre*: (relative residual, rms [A], lag [s])."""
+    best = (np.inf, np.inf, centre)
+    for step, half in ((1.0, LAG_SEARCH_S), (0.1, 1.0)):
+        middle = best[2]
+        for lag in middle + np.arange(-round(half / step), round(half / step) + 1) * step:
+            best = min(best, (*_lag_residual(lag, *signals), float(lag)))
+        if not np.isfinite(best[0]):
+            break
+    return best
+
+
+def pupitre_lag(pupitre_df: pd.DataFrame, reference_df: pd.DataFrame) -> dict[str, Any]:
+    """Clock lag of one pupitre file against the Overview, by least squares on a current.
+
+    The lag minimises the rms difference between the two currents, relative to
+    the range of the current compared, over ±:data:`LAG_SEARCH_S`; when the
+    fit is poor (:data:`LAG_MAX_RESIDUAL`), it is searched again around one
+    hour (:data:`LAG_HOUR_CENTRES_S`). The first pair of
+    :data:`~python_magnetrun.analysis.field_comparison.REFERENCE_LAG_KEYS`
+    present on both sides, with a current that varies, is used.
 
     Parameters
     ----------
     pupitre_df : :class:`~pandas.DataFrame`
         One pupitre file: ``timestamp``, ``Idcct1`` and/or ``Idcct3`` [A].
     reference_df : :class:`~pandas.DataFrame`
-        Overview ``Courants_Alimentations`` data: ``timestamp``,
-        ``Courant_A1`` and/or ``Courant_A3`` [A].
-    record_name : str
-        Overview record name, for error messages.
+        Overview data with the clock drift removed
+        (:func:`_load_overview_group`): ``timestamp``, ``Courant_A1`` and/or
+        ``Courant_A3`` [A].
 
     Returns
     -------
     dict
-        ``{"lag_s", "method", "reference"}`` (``lag_s`` [s]: subtract it from
-        the pupitre timestamps to get the Overview clock), or ``{"error"}``.
+        ``lag_s`` [s] (subtract it from the pupitre timestamps to get the
+        Overview clock; positive when the pupitre clock is ahead), ``method``,
+        ``reference``, ``residual_a`` (rms [A]) and ``residual_rel`` (rms /
+        current range); or only ``error`` when no lag fits.
     """
-    try:
-        if pupitre_df.empty or "timestamp" not in pupitre_df:
-            raise ValueError("no pupitre data")
-        start, end = pupitre_df["timestamp"].min(), pupitre_df["timestamp"].max()
-        window = reference_df[
-            (reference_df["timestamp"] >= start) & (reference_df["timestamp"] <= end)
-        ]
-        if len(window) < 2:
-            raise ValueError("no time overlap between the pupitre file and the Overview")
-        reference_fields = {
-            af.pupitre_key: af
-            for af in discover_pupitre_pigbrother_fields()
-            if af.pupitre_key in REFERENCE_LAG_KEYS
-        }
-        lag, af = compute_reference_lag(
-            SimpleNamespace(filename=record_name),  # type: ignore[arg-type]
-            "overview",
-            pupitre_df,
-            window.reset_index(drop=True),
-            reference_fields,
-            lag_method="resample_1s",
+    fields = {af.pupitre_key: af for af in discover_pupitre_pigbrother_fields()}
+    reason = "no reference current on both sides"
+    for key in REFERENCE_LAG_KEYS:
+        af = fields.get(key)
+        if af is None or key not in pupitre_df or af.pigbrother_channel not in reference_df:
+            continue
+        p = pupitre_df[["timestamp", key]].dropna().sort_values("timestamp")
+        o = reference_df[["timestamp", af.pigbrother_channel]].dropna().sort_values("timestamp")
+        if len(p) < 2 or len(o) < 2:
+            reason = "no current data"
+            continue
+        yp = p[key].to_numpy(dtype=float)
+        if np.ptp(yp) < LAG_MIN_RANGE_A:
+            reason = f"{key} varies by less than {LAG_MIN_RANGE_A:g} A"
+            continue
+        origin = o["timestamp"].iloc[0]
+        signals = (
+            (p["timestamp"] - origin).dt.total_seconds().to_numpy(), yp,
+            (o["timestamp"] - origin).dt.total_seconds().to_numpy(),
+            o[af.pigbrother_channel].to_numpy(dtype=float),
         )
-    except Exception as exc:  # any failure leaves the file out of the cross-check
-        return {"error": f"{type(exc).__name__}: {exc}"}
-    return {
-        "lag_s": lag.seconds,
-        "method": lag.method,
-        "reference": f"{af.pupitre_key}/{af.pigbrother_channel}",
-    }
+        best = _best_lag(0.0, *signals)
+        if best[0] > LAG_MAX_RESIDUAL:
+            best = min(best, *(_best_lag(c, *signals) for c in LAG_HOUR_CENTRES_S))
+        relative, rms, lag = best
+        if relative <= LAG_MAX_RESIDUAL:
+            return {
+                "lag_s": round(lag, 1),
+                "method": "least_squares",
+                "reference": f"{key}/{af.pigbrother_channel}",
+                "residual_a": rms,
+                "residual_rel": relative,
+            }
+        reason = (
+            f"no lag fits {key} (best residual {100 * relative:.1f} % of the current range at {lag:.0f} s)"
+            if np.isfinite(relative) else "no time overlap between the pupitre file and the Overview"
+        )
+    return {"error": reason}
 
 
 def field_file_values(
@@ -398,8 +457,20 @@ def _overview_channel_map(record: OverviewRecord) -> dict[str, set[str]]:
 
 
 def _load_overview_group(files: list[str], housing: str, group: str) -> pd.DataFrame:
-    """One TDMS group of the Overview files, joined end to end."""
-    return load_files_data(files, housing, group, keys=None)
+    """One TDMS group of the Overview files joined end to end, the clock drift removed from each file.
+
+    The drift starts again at each file, so ``timestamp`` is corrected before
+    joining: start + elapsed / :data:`PIGBROTHER_CLOCK_RATIO`. ``t`` follows it.
+    """
+    frames = [f for file in files if not (f := load_files_data([file], housing, group, None)).empty]
+    if not frames:
+        return pd.DataFrame()
+    for frame in frames:
+        start = frame["timestamp"].iloc[0]
+        frame["timestamp"] = start + (frame["timestamp"] - start) / PIGBROTHER_CLOCK_RATIO
+    df = pd.concat(frames, ignore_index=True)
+    df["t"] = df["t"].iloc[0] + (df["timestamp"] - df["timestamp"].iloc[0]).dt.total_seconds()
+    return df
 
 
 def _load_pupitre_file(file: str, housing: str, keys: list[str]) -> pd.DataFrame:
@@ -432,7 +503,8 @@ def check_overview_record(
     -------
     tuple
         ``(checks, lags)``: the rule results then ``Field_scale`` and
-        ``Field_time``; and pupitre file name → :func:`pupitre_lag` result.
+        ``Field_time``; and pupitre file name → :func:`pupitre_lag` result,
+        with the ``clock_ratio`` removed from the Overview.
     """
     sources = record.sources or FileSet()
     names = overview_names(_overview_channel_map(record))
@@ -444,7 +516,7 @@ def check_overview_record(
 
     checks = overview_rule_checks(overview_frame(frames, names, wanted), rules)
     field_df = overview_frame(frames, names, ["Field"])
-    # compute_reference_lag looks the reference channels up by their pigbrother names
+    # pupitre_lag looks the reference channels up by their pigbrother names
     back = {
         af.pupitre_key: af.pigbrother_channel
         for af in discover_pupitre_pigbrother_fields()
@@ -457,11 +529,12 @@ def check_overview_record(
     for file in sources.pupitre:
         name = Path(file).name
         pupitre_df = _load_pupitre_file(file, record.housing, _PUPITRE_KEYS)
-        lag = pupitre_lag(pupitre_df, reference_df, record.filename)
+        lag = pupitre_lag(pupitre_df, reference_df)
         lags[name] = lag
         if "error" in lag:
             per_file[name] = {"n": 0, "scale": None, "time": None, "reason": f"lag: {lag['error']}"}
         else:
+            lag["clock_ratio"] = PIGBROTHER_CLOCK_RATIO
             per_file[name] = field_file_values(pupitre_df, field_df, lag["lag_s"], min_field)
     checks += field_cross_checks(per_file, scale_tol, time_tol, min_field)
     return checks, lags

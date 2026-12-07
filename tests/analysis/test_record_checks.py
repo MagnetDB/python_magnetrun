@@ -17,6 +17,7 @@ from python_magnetrun.analysis import record_checks
 from python_magnetrun.analysis.loaders import FileSet
 from python_magnetrun.analysis.processing import OverviewRecord
 from python_magnetrun.analysis.record_checks import (
+    PIGBROTHER_CLOCK_RATIO,
     OverviewChannel,
     check_overview_record,
     field_cross_checks,
@@ -97,9 +98,9 @@ class TestOverviewNames:
     def test_spaces_are_normalised(self):
         names = overview_names({"Courants Alimentations": {"Champ magn", "Courant GR1"}})
         assert names["Field"] == OverviewChannel(
-            "Courants Alimentations", "Champ magn", "millitesla", "tesla"
+            "Courants_Alimentations", "Champ_magn", "millitesla", "tesla"
         )
-        assert names["Courant_GR1"].channel == "Courant GR1"
+        assert names["Courant_GR1"].channel == "Courant_GR1"
 
     def test_ambiguous_bare_name_is_left_out(self):
         names = overview_names({"G1": {"X"}, "G2": {"X", "Y"}})
@@ -114,6 +115,28 @@ class TestOverviewNames:
 # =============================================================================
 # overview_frame
 # =============================================================================
+class TestOldOverviewFiles:
+    """Before late 2021: ``Courants et Ref. Alimentations``, names with spaces."""
+
+    MAP = {"Courants et Ref. Alimentations": {"Courant_A1", "Courant_A3", "Champ magn"}}
+
+    def test_names_follow_the_tdms_reader(self):
+        """Groups and channels are loaded under the names the reader gives them."""
+        names = overview_names(self.MAP)
+        assert names["Idcct1"].group == "Courants_Alimentations"
+        assert (names["Field"].group, names["Field"].channel) == ("Courants_Alimentations", "Champ_magn")
+
+    def test_lag_of_an_old_record(self, monkeypatch):
+        groups = _overview_groups()
+        monkeypatch.setattr(record_checks, "_overview_channel_map", lambda record: self.MAP)
+        monkeypatch.setattr(record_checks, "_load_overview_group", lambda f, h, group: groups[group])
+        monkeypatch.setattr(record_checks, "_load_pupitre_file", lambda f, h, keys: _pupitre(400, 900))
+        rec = OverviewRecord(filename="M9_Overview_200605-0820", housing="M9",
+                             sources=FileSet(overview=["/d/o.tdms"], pupitre=["/d/p.txt"]))
+        _, lags = check_overview_record(rec, [])
+        assert lags["p.txt"]["lag_s"] == pytest.approx(LAG, abs=0.1)
+
+
 class TestOverviewFrame:
     def test_renames_converts_and_joins_groups(self):
         groups = _overview_groups()
@@ -165,34 +188,116 @@ class TestOverviewRuleChecks:
 # pupitre_lag
 # =============================================================================
 class TestPupitreLag:
-    @pytest.mark.xfail(
-        strict=True,
-        reason="pupitre_lag finds 24 s instead of 33 s: the Overview is cropped to the "
-        "pupitre window before the lag is known",
-    )
     def test_lag_of_a_short_file_inside_the_overview(self):
         ref = _overview_groups()["Courants_Alimentations"]
-        lag = pupitre_lag(_pupitre(400, 900), ref, "rec")
-        assert lag["lag_s"] == pytest.approx(LAG, abs=1)
-        assert lag["method"] == "resample_1s"
+        lag = pupitre_lag(_pupitre(400, 900), ref)
+        assert lag["lag_s"] == pytest.approx(LAG, abs=0.1)
+        assert lag["method"] == "least_squares"
         assert lag["reference"] == "Idcct1/Courant_A1"
+        assert lag["residual_a"] == pytest.approx(0.0, abs=1.0)
+
+    @pytest.mark.parametrize("true_lag", [-221.0, 450.0, 3378.0, -3700.0])
+    def test_large_lags_and_a_missing_hour(self, true_lag):
+        """Up to 600 s, or around one hour (summer time missing on one clock)."""
+        ref = _overview_groups()["Courants_Alimentations"]
+        lag = pupitre_lag(_pupitre(0, 1300, true_lag), ref)
+        assert lag["lag_s"] == pytest.approx(true_lag, abs=0.1)
+
+    def test_pupitre_file_longer_than_the_overview(self):
+        ref = _overview_groups()["Courants_Alimentations"]
+        part = ref[ref["t"].between(350, 800)].reset_index(drop=True)
+        assert pupitre_lag(_pupitre(0, 1300), part)["lag_s"] == pytest.approx(LAG, abs=0.1)
+
+    def test_gap_between_overview_files_is_not_interpolated(self):
+        ref = _overview_groups()["Courants_Alimentations"]
+        ref = ref[~ref["t"].between(480, 720)].reset_index(drop=True)
+        lag = pupitre_lag(_pupitre(0, 1300), ref)
+        assert lag["lag_s"] == pytest.approx(LAG, abs=0.1)
+        assert lag["residual_a"] == pytest.approx(0.0, abs=1.0)
+
+    def test_error_when_the_current_does_not_vary(self):
+        ref = _overview_groups()["Courants_Alimentations"]
+        lag = pupitre_lag(_pupitre(310, 490), ref)  # plateau only: any lag fits
+        assert set(lag) == {"error"}
+
+    def test_error_when_no_lag_fits(self):
+        """Another run attached by mistake: an error, not a doubtful lag."""
+        ref = _overview_groups()["Courants_Alimentations"]
+        other = _pupitre(0, 1300)
+        other["Idcct1"] = other["Idcct3"] = 9000 * np.abs(np.sin(other["t"] / 90.0))
+        assert set(pupitre_lag(other, ref)) == {"error"}
 
     def test_falls_back_to_idcct3(self):
         ref = _overview_groups()["Courants_Alimentations"].drop(columns=["Courant_A1"])
-        lag = pupitre_lag(_pupitre(400, 900), ref, "rec")
+        lag = pupitre_lag(_pupitre(400, 900), ref)
         assert lag["reference"] == "Idcct3/Courant_A3"
 
     def test_error_without_reference_pair(self):
         ref = _overview_groups()["Courants_Alimentations"].drop(
             columns=["Courant_A1", "Courant_A3"]
         )
-        lag = pupitre_lag(_pupitre(400, 900), ref, "rec")
+        lag = pupitre_lag(_pupitre(400, 900), ref)
         assert set(lag) == {"error"}
 
     def test_error_without_overlap(self):
         ref = _overview_groups(n=200)["Courants_Alimentations"]
-        lag = pupitre_lag(_pupitre(600, 900), ref, "rec")
-        assert set(lag) == {"error"}
+        ref["timestamp"] += pd.Timedelta(days=1)
+        assert set(pupitre_lag(_pupitre(400, 900), ref)) == {"error"}
+
+
+# =============================================================================
+# pigbrother clock drift
+# =============================================================================
+def _long_current(t: np.ndarray) -> np.ndarray:
+    """A current [A] with a ramp every 10 to 20 min over several hours."""
+    edges = np.cumsum(np.r_[300, np.tile([600, 900, 1200], 12)])
+    steps = np.tile([9000, -4000, 3000, -6000, 5000, -7000], 7)[: len(edges)]
+    return sum(s * np.clip((t - e) / 60, 0, 1) for e, s in zip(edges, steps, strict=True))
+
+
+def _drifting_file(start: float, stop: float) -> pd.DataFrame:
+    """One Overview file over true time [start, stop): its clock gains 0.173 % from its start."""
+    true = start + np.arange(0, (stop - start) * PIGBROTHER_CLOCK_RATIO) / PIGBROTHER_CLOCK_RATIO
+    t = np.arange(len(true), dtype=float)  # declared step: 1 s
+    return pd.DataFrame({
+        "t": t, "timestamp": ORIGIN + pd.to_timedelta(start + t, unit="s"),
+        "Courant_A1": _long_current(true),
+    })
+
+
+class TestClockDrift:
+    @pytest.fixture()
+    def load(self, monkeypatch):
+        """_load_overview_group on drifting files, given as (start, stop) true times [s]."""
+        def run(*spans):
+            files = {f"f{i}.tdms": _drifting_file(*s) for i, s in enumerate(spans)}
+            monkeypatch.setattr(
+                record_checks, "load_files_data",
+                lambda names, housing, group, keys: files[names[0]].copy(),
+            )
+            return record_checks._load_overview_group(list(files), "M9", "Courants_Alimentations")
+        return run
+
+    def _pupitre(self, start, stop):
+        t = np.arange(start, stop, dtype=float)
+        return pd.DataFrame({
+            "timestamp": ORIGIN + pd.to_timedelta(t + LAG, unit="s"), "Idcct1": _long_current(t),
+        })
+
+    @pytest.mark.parametrize("spans", [[(0, 25000)], [(0, 12000), (12100, 25000)]])
+    def test_drift_removed_in_each_file(self, load, spans):
+        """7 h drift by 43 s; with two files the drift starts again in the second one."""
+        df = load(*spans)
+        seconds = (df["timestamp"] - ORIGIN).dt.total_seconds().to_numpy()
+        assert np.abs(df["Courant_A1"] - _long_current(seconds)).max() < 1.0
+        assert df["t"].to_numpy() == pytest.approx(seconds, abs=1e-3)
+        lag = pupitre_lag(self._pupitre(0, 25000), df)
+        assert lag["lag_s"] == pytest.approx(LAG, abs=0.1)
+        assert lag["residual_a"] < 20
+
+    def test_no_file_loaded(self, monkeypatch):
+        monkeypatch.setattr(record_checks, "load_files_data", lambda *a: pd.DataFrame())
+        assert record_checks._load_overview_group(["f.tdms"], "M9", "g").empty
 
 
 # =============================================================================
@@ -301,10 +406,6 @@ class TestCheckOverviewRecord:
         )
         return rec, loaded_groups
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="Field_time fails: wrong pupitre_lag (see TestPupitreLag)",
-    )
     def test_checks_and_lags(self, record):
         rec, loaded_groups = record
         rule = {"name": "U_A1_vs_A2", "expr": "Tension_A1 - Tension_A2", "stat": "max_abs",
@@ -315,7 +416,8 @@ class TestCheckOverviewRecord:
         assert by_name["Field_scale"]["ok"] is True
         assert by_name["Field_time"]["ok"] is True
         assert set(lags) == {"2025.07.01 - 10:06:40.txt", "2025.07.01 - 10:11:40.txt"}
-        assert all(lag["lag_s"] == pytest.approx(LAG, abs=1) for lag in lags.values())
+        assert all(lag["lag_s"] == pytest.approx(LAG, abs=0.1) for lag in lags.values())
+        assert all(lag["clock_ratio"] == PIGBROTHER_CLOCK_RATIO for lag in lags.values())
         assert sorted(set(loaded_groups)) == ["Courants_Alimentations", "Tensions_Alimentations"]
 
     def test_without_rules_only_needed_groups_load(self, record):
