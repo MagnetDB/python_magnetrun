@@ -278,6 +278,17 @@ def _tdms_end_from_properties(
     return ""
 
 
+def _signal_stats_end(file: str, start_timestamp: float) -> str:
+    """Return the end timestamp of a Signal Stats file, ``""`` when its segments do not repeat."""
+    from ..readers.tdms_blocks import signal_stats_duration
+
+    duration = signal_stats_duration(file)
+    if duration is None:
+        return ""
+    end_dt = datetime.fromtimestamp(start_timestamp) + timedelta(seconds=duration)
+    return end_dt.strftime(TIMESTAMP_FORMAT)
+
+
 def _archive_end_from_mtime(file: str, start_ftimestamp: str) -> str:
     """Return the file modification time as end timestamp when plausible, else ``""``.
 
@@ -356,8 +367,8 @@ def extract_data(
     When *key* is ``None`` and *dry_run* is ``False``, uses lightweight
     metadata-only paths to compute the end timestamp without loading full
     data arrays: the modification time of Archive TDMS files (when
-    plausible), the TDMS channel properties of other TDMS files, the last
-    line of pupitre files. A pupitre file whose last line gives no end, or
+    plausible), the repeated segments of Signal Stats files, the TDMS channel
+    properties of other TDMS files, the last line of pupitre files. A pupitre file whose last line gives no end, or
     one before the start (corrupt tail), is loaded so that the end comes
     from its valid rows.
 
@@ -387,6 +398,7 @@ def extract_data(
         If file extension is not supported
     """
     from ..MagnetRun import MagnetRun  # lazy import to avoid circular dependency
+    from ..readers.tdms_blocks import is_signal_stats
 
     logger.info(
         f"extract_data: file={file}, housing={housing}, assembly={assembly}, key={key}, dry_run={dry_run}"
@@ -434,6 +446,8 @@ def extract_data(
             if key is None:
                 if classify_pigbrother_file(file) == "archive":
                     end_ftimestamp = _archive_end_from_mtime(file, start_ftimestamp)
+                elif is_signal_stats(file):
+                    end_ftimestamp = _signal_stats_end(file, start_timestamp)
                 if not end_ftimestamp:
                     end_ftimestamp = _tdms_end_from_properties(
                         file, start_timestamp, start_ftimestamp

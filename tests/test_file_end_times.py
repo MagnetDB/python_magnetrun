@@ -5,6 +5,8 @@ Covers:
   plausible, otherwise from the TDMS properties
 - Overview TDMS files: always from the TDMS properties (their modification
   time is unreliable)
+- Signal Stats TDMS files: from their repeated segments, otherwise from the TDMS
+  properties
 - Pupitre files whose last line is in a corrupt tail (stale rows from an
   older run, or binary data): end taken from the valid rows instead
 """
@@ -19,6 +21,7 @@ from unittest.mock import patch
 from python_magnetrun.utils.files import TIMESTAMP_FORMAT, extract_data, select_files
 
 _PROPS = "python_magnetrun.utils.files._tdms_end_from_properties"
+_STATS_DURATION = "python_magnetrun.readers.tdms_blocks.signal_stats_duration"
 
 
 def _touch(path: Path, mtime: datetime) -> Path:
@@ -76,6 +79,28 @@ class TestTdmsEndTime:
             _, end, _ = extract_data(str(f), "M9")
         props.assert_called_once()
         assert end == "2025-06-01 20:00:00"
+
+    def test_signal_stats_uses_the_repeated_segments(self, tmp_path: Path) -> None:
+        f = _touch(
+            tmp_path / "Fichiers_stats" / "M9_Stats_250601-174903.tdms",
+            datetime(2025, 6, 1, 22, 5, 33),
+        )
+        with patch(_PROPS) as props, patch(_STATS_DURATION, return_value=3600.0):
+            start, end, _ = extract_data(str(f), "M9")
+        props.assert_not_called()
+        assert (start, end) == ("2025-06-01 17:49:03", "2025-06-01 18:49:03")
+
+    def test_irregular_signal_stats_falls_back(self, tmp_path: Path) -> None:
+        f = _touch(
+            tmp_path / "Fichiers_stats" / "M9_Stats_250601-174903.tdms",
+            datetime(2025, 6, 1, 22, 5, 33),
+        )
+        with patch(_PROPS, return_value="2025-06-01 18:00:00") as props, patch(
+            _STATS_DURATION, return_value=None
+        ):
+            _, end, _ = extract_data(str(f), "M9")
+        props.assert_called_once()
+        assert end == "2025-06-01 18:00:00"
 
 
 # ---------------------------------------------------------------------------

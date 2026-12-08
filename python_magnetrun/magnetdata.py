@@ -122,6 +122,7 @@ def _fromtdms(
     """
     from nptdms import TdmsFile
 
+    from .readers.tdms_blocks import is_signal_stats, open_signal_stats
     from .readers.tdms_reader import TdmsReader
 
     logger.debug(f"load_magnetdata/_fromtdms: {name}")
@@ -141,9 +142,10 @@ def _fromtdms(
     reader.validate(name)
     t_offset: float = reader.t_offset_for(name)
 
-    # Keep handle open — data arrays are read lazily via _ensure_group_loaded()
+    # Keep handle open — data arrays are read lazily via _ensure_group_loaded().
+    # Signal Stats files are read whole: very slow channel by channel.
     t0 = time.perf_counter()
-    rawData = TdmsFile.open(name)
+    rawData = open_signal_stats(name) if is_signal_stats(name) else TdmsFile.open(name)
     elapsed = time.perf_counter() - t0
     mib = os.path.getsize(name) / 1024**2
     logger.debug(f"tdms.io: open file={name} size={mib:.1f}MiB time={elapsed:.3f}s")

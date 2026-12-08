@@ -1,7 +1,8 @@
 # Plan: fast loading of pigbrother files, then Parquet copies (ROADMAP D2)
 
-**Status (2026-12-08): rewritten, awaiting approval of stage 1.** Stage 2 is
-decided once stage 1 is in use.
+**Status (2026-12-08): stage 1 done, see its [results](#results-of-stage-1-2026-12-08);
+one addition awaits approval (shared units table). Stage 2 is decided once stage 1 is
+in use.**
 
 This replaces the general save/load design of April 2026, never started. It is
 kept in git: `git show 5b5d9e4:prompts/parquet-save-load.plan.md`. What still
@@ -128,6 +129,29 @@ One commit in python_magnetrun (branch `overview-record-checks`), one in
 `magnetdb-duckdb-demo`. No push.
 
 **Stop: the user tries the viewer and decides on stage 2.**
+
+### Results of stage 1 (2026-12-08)
+
+- **Tests:** 25 added, 1 548 pass; the known failures are the same (Git LFS data).
+- **Same content:** 102 files of all housings, 2019–2026, loaded with the old and the
+  new code: groups, keys, units, times, properties and 85 million values identical.
+  92 were decoded from their blocks, 10 were irregular and read by `nptdms`.
+- **End times:** 2 562 of the 2 663 files computed, all equal to the stored ones; 101
+  irregular; 1 044 s from calcul24, 8 files at a time.
+- **Loading** (`load_mrun`, 96 MB file): 1.7 s instead of 30 s, of which 0.4 s to read.
+- **Viewer:** same menus, curves and CSV on three files, but still slow to open:
+
+  | File | Before | Now | With a shared units table (measured, not done) |
+  |---|---|---|---|
+  | `M9_Stats_240716-203939` (3.5 h) | 41 s | 15 s | **0.6 s** |
+  | `M10_Stats_220719-133224` (2 h) | 22 s | 10 s | **0.2 s** |
+  | `M8_Stats_251020-144855` (4.2 h, irregular) | 121 s | 44 s | 19 s |
+
+**What is left: the units.** `PigBrotherUnits` and `getUnitKey` in
+`magnetdata_tdms.py` build a new pint registry at each call (about 0.08 s), so once
+per sensor in the menus. `magnetdata_base._make_ureg()` already gives a shared one.
+Using it there also concerns Overview and Archive files. It was not in the approved
+files: awaiting approval.
 
 ## Stage 2: Parquet copies, Signal Stats first
 
