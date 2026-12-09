@@ -473,10 +473,10 @@ class TdmsMagnetData(MagnetDataBase):
             ``(symbol, pint_unit)`` tuple when a match is found, or empty
             tuple ``()`` when no keyword matches.
         """
-        from pint import UnitRegistry
+        from .magnetdata_base import _make_ureg
 
         logger.debug(f"PigBrotherUnits: key={key}")
-        ureg: UnitRegistry = UnitRegistry()
+        ureg = _make_ureg()  # shared: building a registry takes about 0.1 s
 
         _pig_units = {
             "Courant": ("I", ureg.ampere),
@@ -631,9 +631,9 @@ class TdmsMagnetData(MagnetDataBase):
         """
         logger.debug(f"getUnitKey: key={key}")
         if key not in self.Keys:
-            from pint import UnitRegistry
+            from .magnetdata_base import _make_ureg
 
-            ureg: UnitRegistry = UnitRegistry()
+            ureg = _make_ureg()
             if key == "t":
                 return ("t", ureg.second)
             elif key == "timestamp":

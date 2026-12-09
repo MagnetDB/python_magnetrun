@@ -1,8 +1,7 @@
 # Plan: fast loading of pigbrother files, then Parquet copies (ROADMAP D2)
 
-**Status (2026-12-08): stage 1 done, see its [results](#results-of-stage-1-2026-12-08);
-one addition awaits approval (shared units table). Stage 2 is decided once stage 1 is
-in use.**
+**Status (2026-12-09): stage 1 done with the units addition, see the
+[results](#results-of-stage-1-2026-12-08). Stage 2 is decided once stage 1 is in use.**
 
 This replaces the general save/load design of April 2026, never started. It is
 kept in git: `git show 5b5d9e4:prompts/parquet-save-load.plan.md`. What still
@@ -147,11 +146,33 @@ One commit in python_magnetrun (branch `overview-record-checks`), one in
   | `M10_Stats_220719-133224` (2 h) | 22 s | 10 s | **0.2 s** |
   | `M8_Stats_251020-144855` (4.2 h, irregular) | 121 s | 44 s | 19 s |
 
-**What is left: the units.** `PigBrotherUnits` and `getUnitKey` in
-`magnetdata_tdms.py` build a new pint registry at each call (about 0.08 s), so once
-per sensor in the menus. `magnetdata_base._make_ureg()` already gives a shared one.
-Using it there also concerns Overview and Archive files. It was not in the approved
-files: awaiting approval.
+**Units addition** (approved 2026-12-08, done 2026-12-09):
+
+- `PigBrotherUnits` and `getUnitKey` use the shared pint registry of
+  `magnetdata_base._make_ureg()`: they built a new one at each call (about 0.1 s),
+  once per group at loading and once per sensor in the viewer menus.
+- `pigbrother-defs.json` (511 → 653 entries): the channels of the Signal Stats files
+  of 2021-08-31 to 2021-11-08 (old groups `Moy`… `High_f`, names with prefixes, 130
+  files): their field was shown in gauss instead of mT; `ChampSupra` (mT, assumed
+  like `Champ_magn`, user 2026-12-08) and `CourantSupra` (A) of 32 M10 files of
+  2021-2022; the probe names `Interne12` and `interne2` (V). The THD is a ratio, not
+  a percentage: 0.056 in the files is 5.6 % (checked against the harmonics).
+- Dashboard: the THD is shown in % (`GROUP_UNIT_OVERRIDES`), so 5.6 % instead of
+  0.056 %, in the graph and the CSV.
+
+Checked on 123 files (102 Signal Stats, 16 Overview, 5 Archive; 2 Archive files of
+2020 and 2022 cannot be read, before as after): 568 of 20 366 channels change unit or
+display, all of them listed above. Median per Signal Stats file: units resolved in
+under 0.1 s instead of 16.7 s. 19 tests added.
+
+| Opening in the viewer | Before stage 1 | After stage 1 | Now |
+|---|---|---|---|
+| `M9_Stats_240716-203939` (3.5 h) | 41 s | 15 s | **0.6 s** |
+| `M10_Stats_220719-133224` (2 h) | 22 s | 10 s | **0.2 s** |
+| `M8_Stats_251020-144855` (4.2 h, irregular) | 121 s | 44 s | 19 s |
+
+Left: irregular files (read whole by nptdms), and Archive files (7.7 s for 152 MB,
+of which 1.9 s for nptdms).
 
 ## Stage 2: Parquet copies, Signal Stats first
 
