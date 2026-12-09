@@ -70,17 +70,31 @@ Most of the time is in our loader here too: to profile after stage 1.
 - Estimated total: Signal Stats 40 GB, Overview 25 GB, Archive **1.5 TB**. The disk
   of calcul18 had 769 GB free on 2026-10-30.
 
-### What Parquet still brings after stage 1
+### What Parquet would bring (updated 2026-12-09, after stage 1b)
 
-Stage 1 removes the main reason for Parquet. What remains:
+Stage 1 removed the main reason for Parquet: Signal Stats files open in 0.2–2 s
+from the raw files. Stage 2 is kept for later; what it would still bring:
 
-- no network: a file opens in well under a second, also when the records mount is
-  down;
-- 8 times less space and memory traffic for Signal Stats;
-- a format that students and scripts can read without `python_magnetrun`.
+| Gain | Today, raw files | With Parquet copies |
+|---|---|---|
+| Records mount down or slow (rclone, VPN) | files cannot be opened | they open; also on a machine without the mount |
+| Opening a Signal Stats file | 0.2–2 s, plus the network on first access | under 0.1 s |
+| Opening an Archive file | about 8 s for 152 MB (2 s of reading) | well under a second, if copied |
+| Space for Signal Stats | 312 GB on the records server | about 40 GB (8 times smaller) |
+| Reading outside `python_magnetrun` (students, scripts, other tools) | needs our TDMS reader and definitions | pandas, polars, pyarrow, any Parquet reader |
+| Queries over many files | each file loaded in Python | DuckDB `read_parquet` over a whole folder, in SQL, next to the database |
+| Data after ETL, units checked (later) | ETL applied at each load | can be shared as is, with the ETL settings recorded |
 
-Against: a copy to create, update, check and back up. Hence the decision point
-between the two stages.
+No gain for Overview and pupitre files (about 0.1 s already), nor for the 9 tiny
+Signal Stats files left to nptdms.
+
+What it costs: a converter, a nightly job for new files, 40 GB on calcul18 for
+Signal Stats (25 GB for Overview, 1.5 TB for all Archive files, so a selection
+only), checks that a copy is up to date, and its upkeep.
+
+**When to come back to it:** the records mount fails again or must be avoided;
+students or scripts need the data without `python_magnetrun`; analyses over many
+records in DuckDB; Archive files must open faster.
 
 ## Stage 1: fast reading of Signal Stats files
 
