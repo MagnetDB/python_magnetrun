@@ -6,7 +6,10 @@ channel when the channels are read one by one.
 
 When the segments repeat exactly, the position of every value follows from the
 first seconds of the file, and NumPy reads each channel in one operation. A file
-that does not repeat exactly is read by nptdms, whole, with the same result.
+whose rhythm is interrupted now and then (a restart, a changed property) is read
+piece by piece: nptdms reads a condensed copy holding the first repeat of every
+piece and the interruptions, NumPy the other repeats. Any other file is read by
+nptdms, whole, with the same result.
 
 Uses the segments that nptdms keeps internally (``TdmsFile._reader._segments``):
 python_magnetrun pins its version.
@@ -34,10 +37,11 @@ HEAD_BYTES = 400_000
 
 _MAX_SEGMENTS = 60  # per repeat; 5, 13 or 17 in the files of 2019-2026
 _MIN_REPEATS = 3  # to see in the first bytes, after the initial segments
+_MIN_PIECE_REPEATS = 4  # shorter runs are read by nptdms with the interruptions
 _LEAD_IN = struct.Struct("<4sIIQQ")  # tag, flags, version, next segment, raw data
 _TAG = b"TDSm"
 _UNFINISHED = 0xFFFFFFFFFFFFFFFF  # "next segment" when the writer was stopped
-_BIG_ENDIAN, _DAQMX = 1 << 6, 1 << 7  # flags
+_INTERLEAVED, _BIG_ENDIAN, _DAQMX = 1 << 5, 1 << 6, 1 << 7  # flags
 
 
 @dataclass(frozen=True)
@@ -228,11 +232,21 @@ class _BlockGroup:
         return self._group.channels()
 
     def as_dataframe(self, **_options: Any) -> pl.DataFrame:
-        """Values of the group, one column per channel."""
+        """Values of the group, one column per channel; shorter channels end with nulls, as with nptdms."""
         import polars as pl
 
+        series = [
+            pl.Series(c.name, self._values.get(c.path, np.empty(0, np.float64)))
+            for c in self._group.channels()
+        ]
+        if not series:
+            return pl.DataFrame({})
+        length = max(len(s) for s in series)
         return pl.DataFrame(
-            {c.name: self._values.get(c.path, np.empty(0)) for c in self._group.channels()}
+            [
+                s if len(s) == length else pl.concat([s, pl.Series(s.name, [None] * (length - len(s)), s.dtype)])
+                for s in series
+            ]
         )
 
 
@@ -243,15 +257,16 @@ class SignalStatsFile:
 
     Parameters
     ----------
-    layout : Layout
-        Structure of the file.
+    head : nptdms.TdmsFile
+        Groups, channels and properties.
     values : dict
         Values by channel path.
     """
 
-    def __init__(self, layout: Layout, values: dict[str, np.ndarray]) -> None:
-        self.properties = layout.head.properties
-        self._groups = [_BlockGroup(group, values) for group in layout.head.groups()]
+    def __init__(self, head: TdmsFile, values: dict[str, np.ndarray]) -> None:
+        self.properties = head.properties
+        self.values = values
+        self._groups = [_BlockGroup(group, values) for group in head.groups()]
 
     def groups(self) -> list[_BlockGroup]:
         """Groups of the file."""
@@ -261,10 +276,8 @@ class SignalStatsFile:
         """Do nothing: the file is already closed."""
 
 
-def _decode(filename: str) -> SignalStatsFile | None:
+def _decode(data: bytes) -> SignalStatsFile | None:
     """Decode a file from its repeated segments, ``None`` when they do not repeat exactly."""
-    with open(filename, "rb") as f:
-        data = f.read()
     layout = _layout(data[:HEAD_BYTES], len(data))
     if layout is None or not _same_segments_everywhere(data, layout):
         return None
@@ -275,11 +288,154 @@ def _decode(filename: str) -> SignalStatsFile | None:
         )
         first = [np.frombuffer(data, value.dtype, 1, offset) for offset in value.first]
         values[path] = np.concatenate([*first, repeated])
-    # a channel that starts or stops apart from its group: nptdms pads it
-    for group in layout.head.groups():
-        if len({len(values[c.path]) for c in group.channels() if c.path in values}) > 1:
+    return SignalStatsFile(layout.head, values)
+
+
+# ---------------------------------------------------------------------------
+# Files in regular pieces
+# ---------------------------------------------------------------------------
+
+
+def _all_segments(data: bytes) -> tuple[np.ndarray, np.ndarray] | None:
+    """Offset and size of every segment; ``None`` unless the file ends on a complete segment."""
+    offsets, sizes, offset = [], [], 0
+    while offset < len(data):
+        if offset + _LEAD_IN.size > len(data):
             return None
-    return SignalStatsFile(layout, values)
+        tag, flags, _version, next_segment, _raw = _LEAD_IN.unpack_from(data, offset)
+        size = _LEAD_IN.size + next_segment
+        if (
+            tag != _TAG
+            or flags & (_BIG_ENDIAN | _DAQMX)
+            or next_segment == _UNFINISHED
+            or offset + size > len(data)
+        ):
+            return None
+        offsets.append(offset)
+        sizes.append(size)
+        offset += size
+    return np.array(offsets, np.int64), np.array(sizes, np.int64)
+
+
+def _find_pieces(sizes: np.ndarray) -> list[tuple[int, int, int]]:
+    """``(first segment, segments per repeat, repeats)`` of each regular piece, in file order."""
+    n = len(sizes)
+    # for each period, the segments whose size differs from the one a period before
+    breaks = {
+        p: np.flatnonzero(sizes[p:] != sizes[:-p]) + p for p in range(1, min(_MAX_SEGMENTS, n // 2) + 1)
+    }
+    pieces, i = [], 0
+    while i < n:
+        best = None
+        for p, ends in breaks.items():
+            k = int(np.searchsorted(ends, i + p))
+            repeats = ((int(ends[k]) if k < len(ends) else n) - i) // p
+            if repeats >= _MIN_PIECE_REPEATS and (best is None or p * repeats > best[0] * best[1]):
+                best = (p, repeats)
+        if best is None:
+            i += 1
+        else:
+            pieces.append((i, *best))
+            i += best[0] * best[1]
+    return pieces
+
+
+def _same_structure(data: bytes, offsets: np.ndarray, first: int, period: int, repeats: int) -> bool:
+    """Check that every repeat of a piece has the lead-in and metadata of its first repeat."""
+    cycle = int(offsets[first + period] - offsets[first])
+    for k in range(first, first + period):
+        start = int(offsets[k])
+        raw = _LEAD_IN.unpack_from(data, start)[4]
+        heads = np.ndarray((repeats,), f"V{_LEAD_IN.size + raw}", data, offset=start, strides=(cycle,))
+        if not (heads == heads[0]).all():
+            return False
+    return True
+
+
+def _segment_values(segment, flags: int, base: int) -> list[tuple[str, np.dtype, int, int]] | None:
+    """``(path, dtype, offset in the segment, count)`` of the values of a segment, ``None`` if not plain numbers."""
+    out, offset = [], segment.data_position
+    objects = [o for o in segment.ordered_objects if o.has_data]
+    if flags & _INTERLEAVED and any(o.number_values != 1 for o in objects):
+        return None
+    for obj in objects:
+        nptype = obj.data_type.nptype
+        if nptype is None:
+            return None
+        dtype = np.dtype(nptype).newbyteorder("<")
+        if dtype.kind not in "fiu":
+            return None
+        out.append((obj.path, dtype, offset - base, int(obj.number_values)))
+        offset += dtype.itemsize * obj.number_values
+    return out if offset == segment.next_segment_pos else None
+
+
+def _decode_pieces(data: bytes) -> SignalStatsFile | None:
+    """Decode a file made of regular pieces, ``None`` when it cannot be done safely."""
+    from nptdms import TdmsFile
+
+    found = _all_segments(data)
+    if found is None:
+        return None
+    offsets, sizes = found
+    pieces = _find_pieces(sizes)
+    if not pieces:
+        return None
+    for first, period, repeats in pieces:
+        if not _same_structure(data, offsets, first, period, repeats):
+            return None
+    # condensed copy: every segment but the repeats after the first one of each piece
+    skipped = np.zeros(len(sizes), bool)
+    piece_ends = {}  # last segment of a first repeat -> piece
+    for first, period, repeats in pieces:
+        skipped[first + period : first + period * repeats] = True
+        piece_ends[first + period - 1] = (first, period, repeats)
+    kept = np.flatnonzero(~skipped)
+    condensed = b"".join(data[offsets[k] : offsets[k] + sizes[k]] for k in kept)
+    head = TdmsFile.open(io.BytesIO(condensed))
+    segments = head._reader._segments
+    if len(segments) != len(kept) or _has_scaling(head):
+        return None
+
+    chunks: dict[str, list[np.ndarray]] = {}
+    dtypes: dict[str, np.dtype] = {}
+    position = 0  # of the segment in the condensed copy
+    layouts: dict[int, list] = {}  # file segment -> its values
+    for segment, k in zip(segments, kept, strict=True):
+        flags = _LEAD_IN.unpack_from(condensed, position)[1]
+        values = _segment_values(segment, flags, position)
+        if values is None:
+            return None
+        layouts[int(k)] = values
+        for path, dtype, offset, count in values:
+            if dtypes.setdefault(path, dtype) != dtype:
+                return None
+            chunks.setdefault(path, []).append(
+                np.frombuffer(condensed, dtype, count, position + offset)
+            )
+        position += int(sizes[k])
+        if int(k) in piece_ends:
+            first, period, repeats = piece_ends[int(k)]
+            cycle = int(offsets[first + period] - offsets[first])
+            # a channel can be written several times per repeat: its values of
+            # each repeat follow the order of the segments
+            columns: dict[str, list[np.ndarray]] = {}
+            for s in range(first, first + period):
+                for path, dtype, offset, count in layouts[s]:
+                    if count != 1:
+                        return None
+                    columns.setdefault(path, []).append(
+                        np.ndarray(
+                            (repeats - 1,),
+                            dtype,
+                            data,
+                            offset=int(offsets[s]) + cycle + offset,
+                            strides=(cycle,),
+                        )
+                    )
+            for path, cols in columns.items():
+                chunks[path].append(np.stack(cols, axis=1).reshape(-1))
+    return SignalStatsFile(head, {path: np.concatenate(c) for path, c in chunks.items()})
 
 
 def open_signal_stats(filename: str) -> SignalStatsFile | TdmsFile:
@@ -297,15 +453,35 @@ def open_signal_stats(filename: str) -> SignalStatsFile | TdmsFile:
     """
     from nptdms import TdmsFile
 
-    tdms = _decode(filename)
+    with open(filename, "rb") as f:
+        data = f.read()
+    tdms = _decode(data)
     if tdms is None:
-        logger.info(f"{filename}: segments do not repeat exactly, read with nptdms")
-        return TdmsFile.read(filename)
+        tdms = _decode_pieces(data)
+        if tdms is None:
+            logger.info(f"{filename}: not made of repeated segments, read with nptdms")
+            return TdmsFile.read(filename)
     return tdms
 
 
+def _first_group_duration(groups, lengths) -> float | None:
+    """Longest channel of the first group with a time step [s], as nptdms properties give it."""
+    for group in groups:
+        durations = [
+            lengths(channel) * float(channel.properties["wf_increment"])
+            for channel in group.channels()
+            if "wf_increment" in channel.properties and lengths(channel) is not None
+        ]
+        if group.name != "Infos" and durations:
+            return max(durations)
+    return None
+
+
 def signal_stats_duration(filename: str) -> float | None:
-    """Duration of a Signal Stats file, from its first bytes and its size.
+    """Duration of a Signal Stats file.
+
+    From the first bytes and the size when the segments repeat exactly; from
+    the structure of the whole file when it is made of regular pieces.
 
     Parameters
     ----------
@@ -315,19 +491,20 @@ def signal_stats_duration(filename: str) -> float | None:
     Returns
     -------
     float or None
-        Longest channel of the first group [s]; ``None`` when the segments do not
-        repeat exactly or no channel has a time step.
+        Longest channel of the first group [s]; ``None`` when the file is not
+        made of repeated segments or no channel has a time step.
     """
     layout = read_layout(filename)
-    if layout is None:
+    if layout is not None:
+        def repeated(channel):
+            value = layout.values.get(channel.path)
+            return None if value is None else len(value.first) + layout.n_repeats
+
+        return _first_group_duration(layout.head.groups(), repeated)
+    with open(filename, "rb") as f:
+        tdms = _decode_pieces(f.read())
+    if tdms is None:
         return None
-    for group in layout.head.groups():
-        durations = [
-            (len(value.first) + layout.n_repeats) * float(channel.properties["wf_increment"])
-            for channel in group.channels()
-            if "wf_increment" in channel.properties
-            and (value := layout.values.get(channel.path)) is not None
-        ]
-        if group.name != "Infos" and durations:
-            return max(durations)
-    return None
+    return _first_group_duration(
+        tdms.groups(), lambda channel: len(tdms.values[channel.path]) if channel.path in tdms.values else None
+    )

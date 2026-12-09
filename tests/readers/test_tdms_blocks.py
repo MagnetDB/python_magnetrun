@@ -137,19 +137,95 @@ def _several_values_per_block(path: Path) -> None:
     _write(path, [block(s) for s in range(300)])
 
 
+def _interruption(path: Path) -> None:
+    """One second whose blocks carry an extra property: bigger segments, then the same rhythm again."""
+    seconds = [_blocks(s) for s in range(300)]
+    seconds[150] = _blocks(150, note="restart")
+    _write(path, seconds)
+
+
+def _value_missing_at_interruption(path: Path) -> None:
+    """One channel without its value for one second: one value fewer than the others."""
+    seconds = [_blocks(s) for s in range(300)]
+    seconds[150][2] = seconds[150][2][:2]
+    _write(path, seconds)
+
+
+def _other_rhythm_after_interruption(path: Path) -> None:
+    """From the middle on, two groups written in one block: 2 blocks per second instead of 3."""
+    seconds = [_blocks(s) for s in range(300)]
+    for blocks in seconds[150:]:
+        blocks[0:2] = [blocks[0] + blocks[1]]
+    _write(path, seconds)
+
+
+def _many_short_pieces(path: Path) -> None:
+    seconds = [_blocks(s, note="x") if s % 5 == 0 else _blocks(s) for s in range(300)]
+    _write(path, seconds)
+
+
+def _property_changes_in_a_piece(path: Path) -> None:
+    """A property value that changes every second from the middle on, at constant size."""
+    seconds = [_blocks(s) for s in range(150)] + [_blocks(s, note=f"{s:04d}") for s in range(150, 300)]
+    _write(path, seconds)
+
+
+def _changing_rhythm(path: Path) -> None:
+    """Groups written every second or every two seconds: several values of a channel per repeat."""
+    seconds = [_blocks(s, GROUPS if s % 2 == 0 else {"THD": GROUPS["THD"]}) for s in range(300)]
+    _write(path, seconds)
+
+
+PIECES = [
+    _interruption,
+    _value_missing_at_interruption,
+    _other_rhythm_after_interruption,
+    _same_size_but_other_rhythm,
+    _many_short_pieces,
+    _changing_rhythm,
+]
+
+
+class TestFileInPieces:
+    """Regular pieces separated by interruptions: decoded piece by piece, same content as nptdms."""
+
+    @pytest.mark.parametrize("make", PIECES)
+    def test_decoded_from_the_pieces(self, tmp_path: Path, make) -> None:
+        path = tmp_path / NAME
+        make(path)
+        with patch.object(TdmsFile, "read", side_effect=AssertionError("whole file read with nptdms")):
+            tdms = tdms_blocks.open_signal_stats(str(path))
+        assert isinstance(tdms, tdms_blocks.SignalStatsFile)
+        _assert_same_as_nptdms(tdms, path)
+
+    @pytest.mark.parametrize("make", PIECES + [_late_channel])
+    def test_duration(self, tmp_path: Path, make) -> None:
+        path = tmp_path / NAME
+        make(path)
+        reference = TdmsFile.read(str(path))
+        first = next(g for g in reference.groups() if g.name != "Infos")
+        expected = max(len(c) * c.properties["wf_increment"] for c in first.channels())
+        assert tdms_blocks.signal_stats_duration(str(path)) == expected
+
+
 class TestIrregularFile:
-    """Never decoded from the blocks: read whole by nptdms, with the same content."""
+    """Whatever the reader, the content is the one of nptdms."""
 
     @pytest.mark.parametrize(
         "make",
-        [_late_channel, _missing_block, _same_size_but_other_rhythm, _too_short, _scaled, _several_values_per_block],
+        [
+            _late_channel,
+            _missing_block,
+            _property_changes_in_a_piece,
+            _too_short,
+            _scaled,
+            _several_values_per_block,
+        ],
     )
-    def test_falls_back_to_nptdms(self, tmp_path: Path, make) -> None:
+    def test_same_content_as_nptdms(self, tmp_path: Path, make) -> None:
         path = tmp_path / NAME
         make(path)
-        tdms = tdms_blocks.open_signal_stats(str(path))
-        assert isinstance(tdms, TdmsFile)
-        _assert_same_as_nptdms(tdms, path)
+        _assert_same_as_nptdms(tdms_blocks.open_signal_stats(str(path)), path)
 
     def test_cut_file(self, regular: Path) -> None:
         _cut(regular)
@@ -157,7 +233,13 @@ class TestIrregularFile:
         assert isinstance(tdms, TdmsFile)
         _assert_same_as_nptdms(tdms, regular)
 
-    @pytest.mark.parametrize("make", [_late_channel, _missing_block, _too_short, _several_values_per_block])
+    @pytest.mark.parametrize("make", [_scaled, _several_values_per_block])
+    def test_read_by_nptdms(self, tmp_path: Path, make) -> None:
+        path = tmp_path / NAME
+        make(path)
+        assert isinstance(tdms_blocks.open_signal_stats(str(path)), TdmsFile)
+
+    @pytest.mark.parametrize("make", [_too_short, _several_values_per_block])
     def test_no_duration(self, tmp_path: Path, make) -> None:
         path = tmp_path / NAME
         make(path)

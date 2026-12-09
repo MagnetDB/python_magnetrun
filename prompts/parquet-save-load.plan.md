@@ -1,7 +1,8 @@
 # Plan: fast loading of pigbrother files, then Parquet copies (ROADMAP D2)
 
-**Status (2026-12-09): stage 1 done with the units addition, see the
-[results](#results-of-stage-1-2026-12-08). Stage 2 is decided once stage 1 is in use.**
+**Status (2026-12-09): stage 1 done, with the units addition and the files in
+pieces (stage 1b), see the [results](#results-of-stage-1-2026-12-08). Stage 2 is
+decided once stage 1 is in use.**
 
 This replaces the general save/load design of April 2026, never started. It is
 kept in git: `git show 5b5d9e4:prompts/parquet-save-load.plan.md`. What still
@@ -171,8 +172,31 @@ under 0.1 s instead of 16.7 s. 19 tests added.
 | `M10_Stats_220719-133224` (2 h) | 22 s | 10 s | **0.2 s** |
 | `M8_Stats_251020-144855` (4.2 h, irregular) | 121 s | 44 s | 19 s |
 
-Left: irregular files (read whole by nptdms), and Archive files (7.7 s for 152 MB,
-of which 1.9 s for nptdms).
+**Stage 1b: files in regular pieces** (approved 2026-12-09, done the same day).
+Of 15 known irregular files, the long recent ones (90–350 MB, 2025–2026) were 2 to
+6 regular pieces separated by 3 or 54 other segments; the others had many
+interruptions or were tiny. Every segment restates its channels, so:
+
+- the whole file is walked lead-in by lead-in and cut into regular pieces;
+- nptdms reads a condensed copy: every segment but the repeats after the first one
+  of each piece, so that it has the same context as in the file;
+- NumPy reads the other repeats, which must have the lead-in and metadata of the
+  first repeat of their piece, byte for byte; a channel written several times per
+  repeat keeps the order of the segments;
+- channels shorter than the others in their group end with nulls, as with nptdms.
+
+Results:
+
+- **Tests:** 13 more, 1 580 pass, the same known failures.
+- **Same content:** 107 files (the 102 of stage 1 and the irregular ones): every
+  value (113.6 million), unit and property identical to stage 1. 104 decoded from
+  their segments, 3 tiny files read by nptdms.
+- **End times:** 2 654 of the 2 663 files computed, all equal to the stored ones;
+  9 left, all very small (2026-12-09, 1 109 s).
+- **Viewer:** `M8_Stats_251020-144855` (4.2 h) opens in 2.1 s instead of 19 s, with
+  the same curves and CSV.
+
+Left: Archive files (7.7 s for 152 MB, of which 1.9 s for nptdms).
 
 ## Stage 2: Parquet copies, Signal Stats first
 
